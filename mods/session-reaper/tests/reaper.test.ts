@@ -38,6 +38,7 @@ async function start($: any, on: any, w: World) {
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
+  on('prompt.submit', (_: any, e: any) => ({ text: e.text }))
   on('ui.log', () => ({ value: undefined }))
   on('mcp.call', (_: any, e: any) => {
     const reply = (text: string) => ({ value: { isError: false, content: [{ type: 'text', text }] } })
@@ -220,6 +221,159 @@ test('with stuckMinutes 0, never releases a running session', { options: { stuck
   const { clock, killed } = await start($, on, w)
   await clock.advance(TICK)
   expect(killed).toEqual([])
+})
+
+// The hold a session keeps under its own claude.exe while background work it started runs.
+const bg = (r: Row) => `bg:${r.pid}:${r.created}`
+const notice = (id: string, status?: string) =>
+  `<task-notification>\n<task-id>${id}</task-id>\n${status ? `<status>${status}</status>\n` : '<event>tick</event>\n'}<summary>x</summary>\n</task-notification>`
+
+test('keeps an idle session that holds background work until stuckMinutes; forgets holds of ended processes', async ($, on) => {
+  const procs = [row(10, 1, 'claude.exe', 900), row(11, 10, 'bash.exe', 90), row(20, 1, 'claude.exe', 900), row(21, 20, 'node.exe', 900)]
+  const gone = `bg:99:${ft(NOW - 120 * MIN)}`
+  const w: World = {
+    procs,
+    store: { owned: { held: owned(procs[0]!), stuck: owned(procs[2]!) }, [bg(procs[0]!)]: 1, [bg(procs[2]!)]: 1, [gone]: 1 },
+    sessions: [session('held', 90), session('stuck', 800)],
+  }
+  const { clock, pids, store } = await start($, on, w)
+  await clock.advance(TICK)
+  expect(pids()).toEqual([20, 21])
+  expect(store[gone]).toBeUndefined()
+  expect(store[bg(procs[0]!)]).toBe(1)
+})
+
+test('keeps a VS Code or CLI session that holds background work until stuckMinutes', async ($, on) => {
+  const procs = [
+    row(10, 5, 'claude.exe', 900), row(11, 10, 'bash.exe', 90),
+    row(20, 5, 'claude.exe', 900), row(21, 20, 'node.exe', 900),
+    row(30, 5, 'claude.exe', 900), row(31, 30, 'node.exe', 900),
+  ]
+  const w: World = {
+    desk: false, app: null, procs,
+    store: {
+      [cli(procs[0]!)]: active(90), [bg(procs[0]!)]: 1,
+      [cli(procs[2]!)]: active(800), [bg(procs[2]!)]: 2,
+      [cli(procs[4]!)]: active(90),
+    },
+  }
+  const { clock, pids } = await start($, on, w)
+  await clock.advance(TICK)
+  expect(pids()).toEqual([20, 21, 30, 31])
+})
+
+test('a session holds itself while its background shell runs; a monitor event keeps the hold, the end notice drops it', async ($, on) => {
+  const self = row(50, 1, 'claude.exe', 120)
+  const w: World = { id: 'me', self, procs: [self, row(51, 50, 'bash.exe', 100)], me: { lastActivityAt: ago(90) } }
+  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1' } }))
+  const { clock, killed, store } = await start($, on, w)
+  await $.tool.call({ tool: 'Bash', command: 'watch-print', run_in_background: true })
+  await clock.advance(TICK)
+  expect(killed).toEqual([])
+  expect(store[bg(self)]).toBe(1)
+
+  await $.prompt.submit({ text: notice('b1') } as any)
+  delete store[bg(self)]
+  await clock.advance(TICK)
+  expect(killed).toEqual([])
+  expect(store[bg(self)]).toBe(1)
+
+  await $.prompt.submit({ text: notice('b1', 'completed') } as any)
+  await clock.advance(TICK)
+  expect(store[bg(self)]).toBeUndefined()
+  expect(killed.map(k => Number(k.split(':')[0]))).toEqual([51, 50])
+})
+
+test('a subagent\'s background call takes no hold', async ($, on) => {
+  const self = row(50, 1, 'claude.exe', 120)
+  const w: World = { id: 'me', self, procs: [self], me: { lastActivityAt: ago(90) } }
+  on('tool.call', (_: any, e: any) =>
+    e.tool === 'TaskStop'
+      ? { result: { message: 'stopped', task_id: e.task_id, task_type: 'monitor' } }
+      : { result: { taskId: 'm1', timeoutMs: 0, persistent: true } })
+  const { clock, killed, store } = await start($, on, w)
+  await $.tool.call({ tool: 'Monitor', command: 'tail', description: 'log', agentId: 'sub-1' } as any)
+  await clock.advance(TICK)
+  expect(store[bg(self)]).toBeUndefined()
+  expect(killed.map(k => Number(k.split(':')[0]))).toEqual([50])
+})
+
+test('a stopped monitor no longer holds the session', async ($, on) => {
+  const self = row(50, 1, 'claude.exe', 120)
+  const w: World = { id: 'me', self, procs: [self], me: { lastActivityAt: ago(90) } }
+  on('tool.call', (_: any, e: any) =>
+    e.tool === 'TaskStop'
+      ? { result: { message: 'stopped', task_id: e.task_id, task_type: 'monitor' } }
+      : { result: { taskId: 'm1', timeoutMs: 0, persistent: true } })
+  const { clock, killed, store } = await start($, on, w)
+  await $.tool.call({ tool: 'Monitor', command: 'tail', description: 'log' } as any)
+  await clock.advance(TICK)
+  expect(killed).toEqual([])
+  expect(store[bg(self)]).toBe(1)
+  await $.tool.call({ tool: 'TaskStop', task_id: 'm1' } as any)
+  await clock.advance(TICK)
+  expect(killed.map(k => Number(k.split(':')[0]))).toEqual([50])
+})
+
+test('a pending wakeup holds the session until shortly after it fires', async ($, on) => {
+  const self = row(50, 1, 'claude.exe', 120)
+  const w: World = { id: 'me', self, procs: [self], me: { lastActivityAt: ago(90) } }
+  let answer: Record<string, unknown> = { scheduledFor: NOW + 30 * MIN, clampedDelaySeconds: 1800, wasClamped: false }
+  on('tool.call', () => ({ result: answer }))
+  const { clock, killed, store } = await start($, on, w)
+  await $.tool.call({ tool: 'ScheduleWakeup', delaySeconds: 1800, reason: 'r', prompt: '/loop x' } as any)
+  await clock.advance(6 * TICK)
+  expect(killed).toEqual([])
+  expect(store[bg(self)]).toBe(1)
+  await clock.advance(TICK)
+  expect(killed.map(k => Number(k.split(':')[0]))).toEqual([50])
+})
+
+test('ScheduleWakeup stop drops the wakeup hold', async ($, on) => {
+  const self = row(50, 1, 'claude.exe', 120)
+  const w: World = { id: 'me', self, procs: [self], me: { lastActivityAt: ago(90) } }
+  let answer: Record<string, unknown> = { scheduledFor: NOW + 30 * MIN, clampedDelaySeconds: 1800, wasClamped: false }
+  on('tool.call', () => ({ result: answer }))
+  const { clock, killed } = await start($, on, w)
+  await $.tool.call({ tool: 'ScheduleWakeup', delaySeconds: 1800, reason: 'r', prompt: '/loop x' } as any)
+  answer = { scheduledFor: 0, clampedDelaySeconds: 0, wasClamped: false, stopped: true, cancelledWakeups: 1 }
+  await $.tool.call({ tool: 'ScheduleWakeup', stop: true } as any)
+  await clock.advance(TICK)
+  expect(killed.map(k => Number(k.split(':')[0]))).toEqual([50])
+})
+
+test('a recurring cron holds the session until CronDelete; a one-shot cron until it fires', async ($, on) => {
+  const self = row(50, 1, 'claude.exe', 120)
+  const w: World = { id: 'me', self, procs: [self], me: { lastActivityAt: ago(90) } }
+  on('tool.call', (_: any, e: any) =>
+    e.tool === 'CronDelete' ? { result: { id: e.id } }
+      : e.recurring === false ? { result: { id: 'once', humanSchedule: 'x', recurring: false, nextFireAt: NOW + 12 * MIN } }
+        : { result: { id: 'c1', humanSchedule: 'hourly', recurring: true, maxAgeMs: 0 } })
+  const { clock, killed, store } = await start($, on, w)
+  await $.tool.call({ tool: 'CronCreate', cron: '0 * * * *', prompt: 'p' } as any)
+  await $.tool.call({ tool: 'CronCreate', cron: '12 20 11 10 *', prompt: 'q', recurring: false } as any)
+  await clock.advance(6 * TICK)
+  expect(killed).toEqual([])
+  expect(store[bg(self)]).toBe(1)
+  await $.tool.call({ tool: 'CronDelete', id: 'c1' } as any)
+  await clock.advance(TICK)
+  expect(killed.map(k => Number(k.split(':')[0]))).toEqual([50])
+})
+
+test('a remote or failed workflow takes no hold; a local one does', async ($, on) => {
+  const self = row(50, 1, 'claude.exe', 120)
+  const w: World = { id: 'me', self, procs: [self], me: { lastActivityAt: ago(10) } }
+  let answer: Record<string, unknown> = { status: 'remote_launched', taskId: 'w1' }
+  on('tool.call', () => ({ result: answer }))
+  const { clock, store } = await start($, on, w)
+  await $.tool.call({ tool: 'Workflow', script: 'x' } as any)
+  answer = { status: 'async_launched', taskId: 'w2', error: 'syntax' }
+  await $.tool.call({ tool: 'Workflow', script: 'x' } as any)
+  await clock.advance(TICK)
+  expect(store[bg(self)]).toBeUndefined()
+  answer = { status: 'async_launched', taskId: 'w3' }
+  await $.tool.call({ tool: 'Workflow', script: 'x' } as any)
+  expect(store[bg(self)]).toBe(1)
 })
 
 test('leaves a session alone when its recorded process is gone or its PID was reused', async ($, on) => {

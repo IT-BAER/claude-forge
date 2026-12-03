@@ -64,8 +64,79 @@ async function isAppLeader($: Engine, now: number, cfg: Cfg, app: string) {
 // A session without the app's session tools (VS Code, CLI) keeps its own activity record under
 // `cli:<its claude.exe>`, one store key per session so concurrent writers never overwrite each other.
 type Activity = { at: number; busy: boolean }
-type Me = { proc?: Proc; app?: string; sessionId?: string; act: Activity; saved?: string }
+// bg: ids of background work this session started (shell, monitor, workflow, background agent) whose end it has
+// not seen; it runs in the session's own tree, so a release would kill it. waits: pending wakeups and crons, each
+// held until its fire time plus one check interval (a recurring cron until deleted or expired); a release would
+// drop them unfired. held: the count last stored.
+type Me = { proc?: Proc; app?: string; sessionId?: string; act: Activity; saved?: string; bg: Set<string>; waits: Map<string, number>; held?: number }
 const CLI = 'cli:'
+// `bg:<its claude.exe>` = open background tasks and pending wakeups of that session, one key per session like `cli:`.
+const BG = 'bg:'
+const WAKE = 'wakeup'
+
+async function noteWait($: Engine, me: Me, tool: string, result: unknown, grace: number) {
+  const r = (result ?? {}) as Record<string, unknown>
+  if (tool === 'ScheduleWakeup') {
+    if (r.stopped) me.waits.delete(WAKE)
+    // The later wakeup wins: the runtime may keep more than one pending.
+    else if (typeof r.scheduledFor === 'number') me.waits.set(WAKE, Math.max(me.waits.get(WAKE) ?? 0, r.scheduledFor + grace))
+    else return false
+  } else if (tool === 'CronCreate' && typeof r.id === 'string') {
+    const now = await $.clock.now()
+    const maxAge = typeof r.maxAgeMs === 'number' && r.maxAgeMs > 0 ? r.maxAgeMs : 0
+    // A one-shot without nextFireAt fires within a day of its cron match; hold that long at most.
+    me.waits.set(r.id, r.recurring
+      ? (maxAge ? now + maxAge : Infinity)
+      : (typeof r.nextFireAt === 'number' ? r.nextFireAt + grace : now + 24 * 60 * MIN))
+  } else if (tool === 'CronDelete' && typeof r.id === 'string') {
+    me.waits.delete(r.id)
+    if (r.endedLoopWakeup) me.waits.delete(WAKE)
+  } else return false
+  return true
+}
+
+function holds(me: Me, now: number) {
+  for (const [id, until] of me.waits) if (until <= now) me.waits.delete(id)
+  return me.bg.size + me.waits.size
+}
+
+function startedTask(tool: string, result: unknown) {
+  const r = (result ?? {}) as Record<string, unknown>
+  if (typeof r.backgroundTaskId === 'string') return r.backgroundTaskId
+  if (tool === 'Monitor' && typeof r.taskId === 'string') return r.taskId
+  // A remote workflow runs outside this process tree; one that failed to start sends no end notice.
+  if (tool === 'Workflow' && r.status === 'async_launched' && !r.error && typeof r.taskId === 'string') return r.taskId
+  if (tool === 'Agent' && r.status === 'async_launched' && typeof r.agentId === 'string') return r.agentId
+}
+
+// A notice with a <status> reports its tasks ended; a monitor's event notice has none.
+function endedTasks(text: string) {
+  const ids: string[] = []
+  for (const [, body = ''] of text.matchAll(/<task-notification>([\s\S]*?)<\/task-notification>/g)) {
+    if (body.includes('<status>')) for (const [, id] of body.matchAll(/<task-id>([^<]+)<\/task-id>/g)) if (id) ids.push(id)
+  }
+  return ids
+}
+
+async function saveHeld($: Engine, me: Me) {
+  if (!me.proc) return
+  const n = holds(me, await $.clock.now())
+  if (n === me.held) return
+  if (n) await $.store.set(BG + key(me.proc), n)
+  else await $.store.delete(BG + key(me.proc))
+  me.held = n
+}
+
+// The claude.exe keys of sessions that hold background work; holds of ended processes are dropped.
+async function heldProcs($: Engine, live: Map<string, Row>) {
+  const held = new Set<string>()
+  for (const k of (await $.store.keys()).filter(k => k.startsWith(BG))) {
+    const id = k.slice(BG.length)
+    if (live.get(id)?.name.toLowerCase() === 'claude.exe') held.add(id)
+    else await $.store.delete(k)
+  }
+  return held
+}
 
 async function saveActivity($: Engine, me: Me) {
   if (!me.proc || me.sessionId) return
@@ -110,9 +181,10 @@ async function listSessions($: Engine) {
 }
 
 const idle = (s: Session, now: number, ms: number) => now - Date.parse(s.lastActivityAt ?? '') > ms
-// Releasable: idle past the limit; a session the app still shows as running only once stuck past stuckMs (0: never).
-const quiet = (s: Session, now: number, cfg: Cfg) =>
-  idle(s, now, cfg.idleMs) && (!s.isRunning || (cfg.stuckMs > 0 && idle(s, now, cfg.stuckMs)))
+// Releasable: idle past the limit; a session the app still shows as running, or that holds background work,
+// only once stuck past stuckMs (0: never).
+const quiet = (s: Session, now: number, cfg: Cfg, held = false) =>
+  idle(s, now, cfg.idleMs) && (!(s.isRunning || held) || (cfg.stuckMs > 0 && idle(s, now, cfg.stuckMs)))
 
 async function archiveIdle($: Engine, now: number, cfg: Cfg, sessions: Session[]) {
   for (const s of sessions) {
@@ -152,6 +224,7 @@ async function releaseIdle($: Engine, now: number, cfg: Cfg, sessions: Session[]
   const snap = await snapshot($)
   if (!snap) return
   const live = new Map(snap.rows.map(r => [key(r), r]))
+  const held = await heldProcs($, live)
   // A session whose side session still works is kept: the side session reports back to it.
   const parents = new Set(sessions.filter(s => s.isRunning && s.startedBy).map(s => s.startedBy))
   const kill: Row[] = []
@@ -160,7 +233,7 @@ async function releaseIdle($: Engine, now: number, cfg: Cfg, sessions: Session[]
     const root = live.get(key(proc))
     if (!root || root.name.toLowerCase() !== 'claude.exe') { delete owned[id]; changed = true; continue }
     const s = sessions.find(x => x.sessionId === id)
-    if (!s || id === me || s.isArchived || parents.has(id) || !quiet(s, now, cfg)) continue
+    if (!s || id === me || s.isArchived || parents.has(id) || !quiet(s, now, cfg, held.has(key(proc)))) continue
     const members = snap.tree(root).filter(r => !SPARED_IN_SESSION.has(r.name.toLowerCase()))
     kill.push(...members)
     delete owned[id]
@@ -181,7 +254,7 @@ async function releaseSelf($: Engine, now: number, cfg: Cfg, sessions: Session[]
   const got = text(await $.mcp.call(SERVER, 'get_session', { session_id: 'self' }))
   if (!got) return
   const s = JSON.parse(got) as Session
-  if (s.isArchived || !quiet(s, now, cfg)) return
+  if (s.isArchived || !quiet(s, now, cfg, holds(me, now) > 0)) return
   const snap = await snapshot($)
   const root = snap?.rows.find(r => key(r) === key(me.proc!))
   if (!snap || !root) return
@@ -200,6 +273,7 @@ async function releaseSelf($: Engine, now: number, cfg: Cfg, sessions: Session[]
 // those hosts have no sidebar that keeps the session, so the conversation continues only by resuming it.
 async function releaseCli($: Engine, now: number, cfg: Cfg, snap: Snap, mine: Proc | undefined) {
   const live = new Map(snap.rows.map(r => [key(r), r]))
+  const held = await heldProcs($, live)
   const kill: Row[] = []
   for (const k of (await $.store.keys()).filter(k => k.startsWith(CLI))) {
     const id = k.slice(CLI.length)
@@ -207,6 +281,7 @@ async function releaseCli($: Engine, now: number, cfg: Cfg, snap: Snap, mine: Pr
     if (!root || root.name.toLowerCase() !== 'claude.exe') { await $.store.delete(k); continue }
     const a = (await $.store.get(k)) as Activity | undefined
     if (!a || a.busy || (mine && id === key(mine)) || now - a.at < cfg.idleMs) continue
+    if (held.has(id) && !(cfg.stuckMs > 0 && now - a.at >= cfg.stuckMs)) continue
     const members = snap.tree(root).filter(r => !SPARED_IN_SESSION.has(r.name.toLowerCase()))
     kill.push(...members)
     await $.store.delete(k)
@@ -253,6 +328,9 @@ async function stopOrphans($: Engine, now: number, cfg: Cfg, snap: Snap) {
 async function tick($: Engine, cfg: Cfg, me: Me) {
   const now = await $.clock.now()
   try { await reportSelf($, me) } catch (err) { log($, `self report failed: ${String(err).slice(0, 200)}`) }
+  // Rewritten each tick while held: a leader whose snapshot missed this process may have dropped the key.
+  if (me.bg.size || me.waits.size) me.held = undefined
+  await saveHeld($, me).catch(err => log($, `hold save failed: ${String(err).slice(0, 200)}`))
   if (me.sessionId && me.app && (await isAppLeader($, now, cfg, me.app))) {
     const sessions = await listSessions($)
     if (cfg.archiveMs) try { await archiveIdle($, now, cfg, sessions) } catch (err) { log($, `archive failed: ${String(err).slice(0, 200)}`) }
@@ -275,7 +353,7 @@ export const register: Register = (on, options) => {
   const intervalMs = num(options.intervalMinutes, 5) * MIN
   const stuckMs = (typeof options.stuckMinutes === 'number' && options.stuckMinutes >= 0 ? options.stuckMinutes : 720) * MIN
   const cfg: Cfg = { idleMs, archiveMs, orphanMs, cpuIdle, intervalMs, stuckMs }
-  const me: Me = { act: { at: 0, busy: false } }
+  const me: Me = { act: { at: 0, busy: false }, bg: new Set(), waits: new Map() }
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -294,4 +372,25 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined) await note($, me, { busy: false })
     return done
   })
+  on('tool.call', async ($, e, next) => {
+    const done = await next(e)
+    if (done.deny !== undefined || done.isError) return done
+    // Wakeups and crons belong to the session whichever loop set them.
+    let changed = await noteWait($, me, e.tool, done.result, intervalMs)
+    // Background work: main loop only, as a subagent's task reports to that subagent and its end never reaches here.
+    if (e.agentId === undefined) {
+      const stopped = e.tool === 'TaskStop' ? (done.result as { task_id?: string } | undefined)?.task_id : undefined
+      const started = startedTask(e.tool, done.result)
+      if (stopped) me.bg.delete(stopped)
+      if (started) me.bg.add(started)
+      changed ||= !!(stopped || started)
+    }
+    if (changed) await saveHeld($, me).catch(err => log($, `hold save failed: ${String(err).slice(0, 200)}`))
+    return done
+  }).catch(($, e, next) => next(e))
+  on('prompt.submit', async ($, e, next) => {
+    const ended = me.bg.size ? endedTasks(e.text).filter(id => me.bg.delete(id)) : []
+    if (ended.length) await saveHeld($, me).catch(err => log($, `hold save failed: ${String(err).slice(0, 200)}`))
+    return next(e)
+  }).catch(($, e, next) => next(e))
 }
