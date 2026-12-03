@@ -45,7 +45,7 @@ const S = {
   agentsRunning: 0,
   rateLimits: [],
   compacts: 0, // compactions of this chat's main conversation
-  scanned: 0, // bytes of this chat's transcript already read for compaction rows
+  head: '', // headOf the conversation's first message, which a compaction replaces
 }
 
 // compactHandoff: at that many compactions of one chat the band hands off, clears and continues; 0 is never
@@ -62,8 +62,6 @@ let fleet = [] // heartbeats of every session, this one included
 const alerted = new Map() // sessionId -> state or warning key already announced
 let paneOpen = false
 let lastStepTotal = 0 // the previous main-loop request's input; a drop below 60 % is a compaction or /clear
-let scanTail = '' // the transcript's last row while Claude Code is still writing it
-let scanning = false
 let modelLimits = [] // per-model weekly windows (Fable, ...) from the usage endpoint
 let usageAskedAt = -Infinity
 let handoffPending = false
@@ -312,61 +310,47 @@ async function captureHandoff($, e) {
 }
 
 // Every compaction loses detail: a chat compacted compactHandoff times goes on in a fresh one.
-// A compaction of the main conversation leaves one compact_boundary row in the chat's transcript. The band counts
-// those rows: session.compact and session.append's compaction rows never reach an installed mod where cc-plugin-sec-default is seated.
-const BOUNDARY = '"subtype":"compact_boundary"'
-const SCAN_CHUNK = 4 * 1024 * 1024 // the most one $.fs.read takes
+// No compaction event reaches an installed mod here (session.compact, classic.PreCompact, classic.PostCompact,
+// session.append's compact_boundary row), and $.fs.read reads whole files of at most 4 MiB. So the band compares
+// the first message of the conversation as requests carry it: a compaction replaces it with its summary.
+export function headOf(messages) {
+  const first = (messages && messages[0] && messages[0].content) || []
+  const text = first.filter((b) => b.type === 'text').map((b) => b.text).join('\n')
+  let h = 0x811c9dc5 // FNV-1a
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193)
+  return text ? `${text.length}:${(h >>> 0).toString(36)}` : ''
+}
 
-function isBoundary(line) {
+// The live context's tokens: absent before the first response of a fresh chat or of one just compacted
+async function liveTokens($) {
   try {
-    const row = JSON.parse(line)
-    return row.type === 'system' && row.subtype === 'compact_boundary' && !row.isSidechain
+    return (await $.session.usage()).context.tokens
   } catch {
-    return false // a piece of a row longer than one read
+    return 0
   }
 }
 
-// Reads what the transcript gained since the last read and counts its compactions. A transcript read
-// from its start (a chat the band has no count for) is counted without a handoff: those compactions are its past.
-async function readCompactions($) {
-  if (!S.id || scanning) return
-  scanning = true
+// Runs after a main-loop request that started with no live context tokens. A chat the band has no first
+// message for starts counting from the one it has now.
+async function noteCompaction($) {
   const id = S.id
-  const past = S.scanned === 0
-  let found = 0
+  let messages = []
   try {
-    const path = transcriptPath()
-    const { size } = await $.fs.stat(path)
-    while (S.id === id && S.scanned < size) {
-      const length = Math.min(SCAN_CHUNK, size - S.scanned)
-      const text = scanTail + (await $.fs.read(path, { offset: S.scanned, length }))
-      if (S.id !== id) break
-      const end = text.lastIndexOf('\n') + 1
-      let rows = 0
-      for (let at = text.indexOf(BOUNDARY); at >= 0 && at < end; ) {
-        const stop = text.indexOf('\n', at)
-        if (isBoundary(text.slice(text.lastIndexOf('\n', at) + 1, stop))) rows += 1
-        at = text.indexOf(BOUNDARY, stop)
-      }
-      // count and position change together: a heartbeat between two reads stores both
-      S.scanned += length
-      S.compacts += rows
-      found += rows
-      // a row with no end yet waits for the next read; one longer than a whole read is no compaction row
-      scanTail = text.length - end > SCAN_CHUNK ? '' : text.slice(end)
-    }
+    messages = await $.session.messages({ as: 'api' })
   } catch {
-    // no transcript yet, or not readable: the next request reads again
-  } finally {
-    scanning = false
+    return
   }
-  if (!found || S.id !== id) return
+  const head = headOf(messages)
+  if (!head || head === S.head || S.id !== id) return
+  const known = Boolean(S.head)
+  S.head = head
+  if (known) S.compacts += 1
   try {
     await heartbeat($, true)
   } catch {
     // the request is done: a failed status write must not fail its hook
   }
-  if (!past && settings.compactHandoff > 0 && S.compacts >= settings.compactHandoff && !H.armed && !handoffPending) {
+  if (known && settings.compactHandoff > 0 && S.compacts >= settings.compactHandoff && !H.armed && !handoffPending) {
     toast($, `${S.compacts} compactions in this chat: writing a session handoff, then clearing and continuing in a fresh chat.`, { timeoutMs: 15000 })
     H.askAfter = 'continue'
     // off the hook: a command started inside a hook the session is waiting on is refused
@@ -619,7 +603,7 @@ function myHeartbeat() {
     agentsRunning: S.agentsRunning,
     lastTurnEnd: S.lastTurnEnd,
     compacts: S.compacts,
-    scanned: S.scanned,
+    head: S.head,
     updatedAt: now,
   }
 }
@@ -715,19 +699,16 @@ async function restoreSession($) {
     H.file = ''
     if (H.lastFile) await captureHandoffFile($, H.lastFile)
   }
-  await readCompactions($)
   await heartbeat($, true)
 }
 
-// This chat's transcript. Claude Code names the folder after the launch cwd.
-const transcriptPath = () => `${claudeDir}/projects/${S.cwd.replace(/[^A-Za-z0-9]/g, '-')}/${S.id}.jsonl`.replace(/\\/g, '/')
-
 // When the transcript's last model response was written. Not the file's mtime:
-// a resume appends rows.
+// a resume appends rows. Claude Code names the folder after the launch cwd.
 async function lastResponseAt($) {
+  const path = `${claudeDir}/projects/${S.cwd.replace(/[^A-Za-z0-9]/g, '-')}/${S.id}.jsonl`.replace(/\\/g, '/')
   let lines = []
   try {
-    lines = (await $.fs.read(transcriptPath())).split('\n')
+    lines = (await $.fs.read(path)).split('\n')
   } catch {
     return 0 // no transcript there: the cache state stays unknown
   }
@@ -758,7 +739,6 @@ async function followSessionId($) {
   if (id === S.id) return // another call took this id meanwhile
   S.id = id
   Object.assign(S, stored)
-  scanTail = ''
   S.label = basename(S.cwd)
   S.lastActivity = 0
   S.keepWarm = false
@@ -768,15 +748,15 @@ async function followSessionId($) {
   await restoreSession($)
 }
 
-// A chat's compaction count and how far its transcript was read, from its live file: the module starts over
-// on a mod reload and in the new process of a reopened chat. With no record the transcript is read from its start.
+// A chat's compaction count and first message, from its live file: the module starts over
+// on a mod reload and in the new process of a reopened chat.
 async function storedCompacts($, id) {
   try {
     const path = outsidePath('live', id)
     const live = (await $.fs.exists(path)) ? JSON.parse(await $.fs.read(path)) : {}
-    return { compacts: Number(live.compacts) || 0, scanned: Number(live.scanned) || 0 }
+    return { compacts: Number(live.compacts) || 0, head: String(live.head || '') }
   } catch {
-    return { compacts: 0, scanned: 0 }
+    return { compacts: 0, head: '' }
   }
 }
 
@@ -1071,7 +1051,6 @@ export function register(on) {
     S.model = await $.session.model()
     // before any heartbeat rewrites the live file
     Object.assign(S, await storedCompacts($, S.id))
-    scanTail = ''
     await restoreAuto($)
     await loadSettings($)
     await readRecording($)
@@ -1156,7 +1135,9 @@ export function register(on) {
   // Each main-loop request: did it read the cache, or rewrite it?
   on('turn.step', async function* ($, e, next) {
     const startedAt = await $.clock.now()
+    const fresh = !e.agentId && (await liveTokens($)) === undefined
     const result = yield* next(e)
+    if (fresh) await noteCompaction($)
     if (e.agentId || !result || !result.usage) return result
     now = await $.clock.now()
     const u = result.usage
@@ -1184,7 +1165,6 @@ export function register(on) {
     }
     S.ctx = total
     S.lastActivity = now
-    await readCompactions($)
     return result
   })
 
