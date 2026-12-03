@@ -17,6 +17,7 @@ async function start($: any, on: any, extra: (on: any) => void = () => {}, seed:
   const toasts: string[] = []
   const sid = { value: 'sess-1' }
   const agents = { value: [] as any[] }
+  const onRun = { value: async (_command: string) => {} }
   const clock = mock.clock(on, { now: NOW })
   mock.store(on)
   mock.env(on, { USERPROFILE: 'D:\\home\\t', ...env })
@@ -30,7 +31,7 @@ async function start($: any, on: any, extra: (on: any) => void = () => {}, seed:
   on('session.end', (_: any, e: any) => ({ sessionId: e.sessionId }))
   on('agent.list', () => ({ value: agents.value }))
   on('command.list', () => ({ value: [{ name: 'session-handoff', description: '', source: 'user' }] }))
-  on('command.run', (_: any, e: any) => { ran.push(e.command); return {} })
+  on('command.run', async (_: any, e: any) => { ran.push(e.command); await onRun.value(e.command); return {} })
   on('ui.toast', (_: any, e: any) => { toasts.push(e.text); return { value: undefined } })
   on('ui.invalidate', () => ({ value: undefined }))
   on('fs.exists', (_: any, e: any) => ({ value: norm(e.path) in files }))
@@ -38,7 +39,7 @@ async function start($: any, on: any, extra: (on: any) => void = () => {}, seed:
   on('fs.write', (_: any, e: any) => { files[norm(e.path)] = e.text; return { value: undefined } })
   await $.session.start({ cwd: 'd:\\VSC\\demo', surface: null, isInteractive: true })
   const live = (id = 'sess-1') => JSON.parse(files[`${BASE}/live/${id}.json`]!)
-  return { files, ran, clock, live, sid, toasts, agents }
+  return { files, ran, clock, live, sid, toasts, agents, onRun }
 }
 
 test('heartbeat writes a live status file', async ($, on) => {
@@ -120,6 +121,27 @@ test('the chat after clear and continue does not take over the previous chat\'s 
   messages = [{ role: 'user', text: 'Continue from session handoff: read D:/p/.claude/session-handoff.md', toolUses: [] }]
   await clock.advance(2000)
   expect(live('sess-2').handoff).toBe('idle')
+})
+
+test('the chat that clear and continue ends is not left clearing in its live file', async ($, on) => {
+  const handoff = '<!-- handoff: 2026-10-09T20:45:45+02:00 | session: sess-1 | status: active -->\n' + 'x'.repeat(300)
+  const { files, ran, clock, live, sid, onRun } = await start($, on, (on) => {
+    on('session.messages', () => ({ value: [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 't1', tool: 'Write', input: { file_path: 'D:\\p\\.claude\\session-handoff.md', content: '...' } }] }] }))
+    on('prompt.submit', (_: any, e: any) => ({ text: e.text }))
+  }, { 'D:/p/.claude/session-handoff.md': handoff })
+  // the engine ends the chat while /clear is still running, before the band submits the resume prompt
+  let release = () => {}
+  onRun.value = (command) => (command === 'clear' ? new Promise<void>((r) => { release = r }) : Promise.resolve())
+  files[CMD] = JSON.stringify({ cmd: 'continue', at: NOW })
+  const advanced = clock.advance(2000)
+  for (let i = 0; i < 200 && !ran.includes('clear'); i++) await new Promise((r) => setTimeout(r, 5))
+  expect(ran).toContain('clear')
+  await $.session.end({ reason: 'clear', sessionId: 'sess-1' } as any)
+  sid.value = 'sess-2'
+  release()
+  await advanced
+  expect(live().ended).toBe(true)
+  expect(live().handoff).toBe('idle')
 })
 
 // A reopened chat is a process started with --resume: only session.start fires

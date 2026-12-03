@@ -675,7 +675,8 @@ async function writeLive($, hb, ended) {
       // surfaces unavailable: the reader falls back to matching the cwd
     }
     lastLiveHandoff = handoffState()
-    const live = { ...hb, surfaces, rateLimits: allLimits(), rewriteUsd: rewriteCost(S.ctx, S.model, ttlMin()), bigTokens: settings.bigTokens, masked: rec.strict, handoff: lastLiveHandoff, auto, bg: [...bgShells], ended }
+    // an ended chat has no handoff in progress: clear and continue ends it while it still shows clearing
+    const live = { ...hb, surfaces, rateLimits: allLimits(), rewriteUsd: rewriteCost(S.ctx, S.model, ttlMin()), bigTokens: settings.bigTokens, masked: rec.strict, handoff: ended ? 'idle' : lastLiveHandoff, auto, bg: [...bgShells], ended }
     await $.fs.write(outsidePath('live', hb.id), JSON.stringify(live))
   } catch {
     // a failed write only leaves the outside readers stale
