@@ -49,14 +49,15 @@ Hover `c`, `ctx`, `rwc`, `sc` or `cr` for an explanation above the band: what th
 
 ## Commands
 
-All commands are subcommands of `/session-band`. It runs at once, also while Claude works. Type `/session-band ` and the first letter of a subcommand: the typeahead lists the matching subcommands with what each does, and after `toasts`, `alerts`, `guard`, `ttl`, `keepwarm` or `handoff` their values.
+All commands are subcommands of `/session-band`. It runs at once, also while Claude works. Type `/session-band ` and the first letter of a subcommand: the typeahead lists the matching subcommands with what each does, and after `toasts`, `alerts`, `guard`, `ttl`, `keepwarm`, `handoff` or `compacts` their values.
 
 - `/session-band keepwarm [hours|off]` keeps this chat's cache warm, 4 hours by default, with a small ping shortly before it would expire.
 - Cold-send guard: a message into a chat over 150k tokens after its cache expired asks first: Send anyway, Compact first, or Cancel.
 - `/session-band board` shows every local chat in one pane: waiting on you first, then working, then the ones whose cache cools soonest.
 - `/session-band handoff` (or the `handoff` button) runs the bundled `session-handoff` skill, then clears the chat and starts the fresh one from the handoff. Typed while Claude works, the skill is queued until the turn ends; `/session-band handoff continue` then says to wait and does nothing.
+- Compaction handoff: every compaction loses detail, so a chat that was compacted 10 times goes on in a fresh one. At the 10th compaction the band runs the session handoff when the turn ends, then clears the chat and continues from the handoff, once and without a question. It counts `/compact` and automatic compactions of the main conversation, not those of subagents. The band counts the rows that compactions leave in the chat's transcript file, and reads the new part of that file after each request; the `session.compact` event does not reach an installed mod in a Team or Enterprise organization. So a `/compact` typed while the chat is idle counts with the next request. The count belongs to the chat: it survives a mod reload and a restart, and the chat after a clear starts at 0. A chat from before this version starts with the compactions its transcript already holds, and hands off at its next compaction if that is 10 or more. `/session-band compacts <n>` changes the count, `/session-band compacts off` turns it off.
 - The `A` button at the right end of the band toggles [autonomous mode](#autonomous-mode-a): handoffs are cleared and continued without you.
-- `/session-band` shows status and settings, including whether toasts and alerts are on and the exact command to switch each: `ttl 5|60|auto`, `guard on|off`, `big 150k`, `alerts [on|off]`, `toasts [on|off]`.
+- `/session-band` shows status and settings, including whether toasts and alerts are on and the exact command to switch each, and how often this chat was compacted: `ttl 5|60|auto`, `guard on|off`, `big 150k`, `alerts [on|off]`, `toasts [on|off]`, `compacts <n|off>`.
 - Alerts are off by default. They are the unasked toasts: a big cache about to go cold, and another chat waiting on you. `/session-band alerts` toggles them.
 - Toasts are on by default. `/session-band toasts off` mutes every toast of the band, errors included; the band and footer still show the state. `/session-band toasts` toggles them.
 - Earlier versions had `/cache`, `/keepwarm`, `/board` and `/handoff`. They are gone; use the subcommands above.
@@ -86,7 +87,7 @@ A lasts for the current Claude Code process only. It is not saved, so a restart 
 3. The band runs `/clear` and sends the resume line as your message: `Continue from session handoff: read <file>, consume it with session-handoff, do not re-explore.`
 4. The fresh chat consumes the handoff and works. If it ends with a new handoff, the loop goes to step 1.
 
-The band does not tell Claude to write handoffs. A new handoff comes from you (`/session-band handoff`, the `h` button), from a hook of your own (for example at a context size), or from the handoff itself, when its remaining steps say to hand off again.
+The band does not tell Claude to write handoffs. A new handoff comes from you (`/session-band handoff`, the `h` button), from the compaction count (`/session-band compacts`), from a hook of your own (for example at a context size), or from the handoff itself, when its remaining steps say to hand off again.
 
 ### When A turns itself off
 

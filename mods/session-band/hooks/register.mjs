@@ -44,9 +44,12 @@ const S = {
   warnedFor: 0,
   agentsRunning: 0,
   rateLimits: [],
+  compacts: 0, // compactions of this chat's main conversation
+  scanned: 0, // bytes of this chat's transcript already read for compaction rows
 }
 
-const settings = { bigTokens: 150000, guard: true, ttlMin: 0, alerts: false, toasts: true, keepWarmHours: 4 }
+// compactHandoff: at that many compactions of one chat the band hands off, clears and continues; 0 is never
+const settings = { bigTokens: 150000, guard: true, ttlMin: 0, alerts: false, toasts: true, keepWarmHours: 4, compactHandoff: 10 }
 const names = { cmd: 'session-band' }
 
 let now = 0
@@ -59,6 +62,8 @@ let fleet = [] // heartbeats of every session, this one included
 const alerted = new Map() // sessionId -> state or warning key already announced
 let paneOpen = false
 let lastStepTotal = 0 // the previous main-loop request's input; a drop below 60 % is a compaction or /clear
+let scanTail = '' // the transcript's last row while Claude Code is still writing it
+let scanning = false
 let modelLimits = [] // per-model weekly windows (Fable, ...) from the usage endpoint
 let usageAskedAt = -Infinity
 let handoffPending = false
@@ -75,7 +80,7 @@ const HANDOFF_SKILL = /(^|:)session-handoff$/
 const H = {
   armed: false,
   notTurn: '', // a turn already running when the handoff was queued: not the handoff's
-  askAfter: false, // /session-band handoff asks "clear and continue?" once the handoff is in
+  askAfter: false, // once the handoff is in: true asks "clear and continue?" (/session-band handoff), 'continue' does it unasked (the compaction handoff)
   text: '',
   path: '',
   file: '', // a handoff file Claude wrote with Write/Edit this turn (no button, no command)
@@ -249,8 +254,7 @@ async function captureHandoffFile($, path = H.file, early = false) {
     H.armed = false
     H.notTurn = ''
     H.askAfter = false
-    // Off the hook: the turn is ending, and a dialog would hold it open
-    if (askAfter) $.clock.after(300, () => offerContinue($).catch(() => {}))
+    afterHandoff($, askAfter)
     return true
   } catch {
     return false
@@ -304,8 +308,85 @@ async function captureHandoff($, e) {
   }
   const saved = H.path ? `Handoff saved to ${H.path}.` : 'Handoff captured (the backup file could not be written).'
   toast($, `${saved} Press c on the band or type /${names.cmd} handoff continue to clear and continue.`, { timeoutMs: 15000 })
-  // Off the hook: the turn is ending, and a dialog would hold it open
-  if (askAfter) $.clock.after(300, () => offerContinue($).catch(() => {}))
+  afterHandoff($, askAfter)
+}
+
+// Every compaction loses detail: a chat compacted compactHandoff times goes on in a fresh one.
+// A compaction of the main conversation leaves one compact_boundary row in the chat's transcript. The band counts
+// those rows: session.compact and session.append's compaction rows never reach an installed mod where cc-plugin-sec-default is seated.
+const BOUNDARY = '"subtype":"compact_boundary"'
+const SCAN_CHUNK = 4 * 1024 * 1024 // the most one $.fs.read takes
+
+function isBoundary(line) {
+  try {
+    const row = JSON.parse(line)
+    return row.type === 'system' && row.subtype === 'compact_boundary' && !row.isSidechain
+  } catch {
+    return false // a piece of a row longer than one read
+  }
+}
+
+// Reads what the transcript gained since the last read and counts its compactions. A transcript read
+// from its start (a chat the band has no count for) is counted without a handoff: those compactions are its past.
+async function readCompactions($) {
+  if (!S.id || scanning) return
+  scanning = true
+  const id = S.id
+  const past = S.scanned === 0
+  let found = 0
+  try {
+    const path = transcriptPath()
+    const { size } = await $.fs.stat(path)
+    while (S.id === id && S.scanned < size) {
+      const length = Math.min(SCAN_CHUNK, size - S.scanned)
+      const text = scanTail + (await $.fs.read(path, { offset: S.scanned, length }))
+      if (S.id !== id) break
+      const end = text.lastIndexOf('\n') + 1
+      let rows = 0
+      for (let at = text.indexOf(BOUNDARY); at >= 0 && at < end; ) {
+        const stop = text.indexOf('\n', at)
+        if (isBoundary(text.slice(text.lastIndexOf('\n', at) + 1, stop))) rows += 1
+        at = text.indexOf(BOUNDARY, stop)
+      }
+      // count and position change together: a heartbeat between two reads stores both
+      S.scanned += length
+      S.compacts += rows
+      found += rows
+      // a row with no end yet waits for the next read; one longer than a whole read is no compaction row
+      scanTail = text.length - end > SCAN_CHUNK ? '' : text.slice(end)
+    }
+  } catch {
+    // no transcript yet, or not readable: the next request reads again
+  } finally {
+    scanning = false
+  }
+  if (!found || S.id !== id) return
+  try {
+    await heartbeat($, true)
+  } catch {
+    // the request is done: a failed status write must not fail its hook
+  }
+  if (!past && settings.compactHandoff > 0 && S.compacts >= settings.compactHandoff && !H.armed && !handoffPending) {
+    toast($, `${S.compacts} compactions in this chat: writing a session handoff, then clearing and continuing in a fresh chat.`, { timeoutMs: 15000 })
+    H.askAfter = 'continue'
+    // off the hook: a command started inside a hook the session is waiting on is refused
+    $.clock.after(50, () => runHandoff($).catch(() => {}))
+  }
+}
+
+// What follows a captured handoff. Off the hook: the turn is ending, and a dialog would hold it open
+function afterHandoff($, askAfter) {
+  if (askAfter === 'continue') $.clock.after(AUTO_GRACE, () => continueOnce($).catch(() => {}))
+  else if (askAfter) $.clock.after(300, () => offerContinue($).catch(() => {}))
+}
+
+// The compaction handoff clears and continues once, without A. It waits out a turn, a question and
+// background agents, and stops when the handoff is gone (a new message made it out of date).
+async function continueOnce($) {
+  now = await $.clock.now()
+  if (!H.text || H.continuing) return
+  if (S.working || S.waitingSince || S.agentsRunning) return void $.clock.after(AUTO_GRACE, () => continueOnce($).catch(() => {}))
+  await clearAndContinue($)
 }
 
 async function offerContinue($) {
@@ -537,6 +618,8 @@ function myHeartbeat() {
     coldUsd,
     agentsRunning: S.agentsRunning,
     lastTurnEnd: S.lastTurnEnd,
+    compacts: S.compacts,
+    scanned: S.scanned,
     updatedAt: now,
   }
 }
@@ -632,16 +715,19 @@ async function restoreSession($) {
     H.file = ''
     if (H.lastFile) await captureHandoffFile($, H.lastFile)
   }
+  await readCompactions($)
   await heartbeat($, true)
 }
 
+// This chat's transcript. Claude Code names the folder after the launch cwd.
+const transcriptPath = () => `${claudeDir}/projects/${S.cwd.replace(/[^A-Za-z0-9]/g, '-')}/${S.id}.jsonl`.replace(/\\/g, '/')
+
 // When the transcript's last model response was written. Not the file's mtime:
-// a resume appends rows. Claude Code names the folder after the launch cwd.
+// a resume appends rows.
 async function lastResponseAt($) {
-  const path = `${claudeDir}/projects/${S.cwd.replace(/[^A-Za-z0-9]/g, '-')}/${S.id}.jsonl`.replace(/\\/g, '/')
   let lines = []
   try {
-    lines = (await $.fs.read(path)).split('\n')
+    lines = (await $.fs.read(transcriptPath())).split('\n')
   } catch {
     return 0 // no transcript there: the cache state stays unknown
   }
@@ -667,7 +753,12 @@ async function followSessionId($) {
     return
   }
   if (!id || id === S.id || id === endedId) return
+  // read before S.id changes: until then no heartbeat writes this id's live file
+  const stored = await storedCompacts($, id)
+  if (id === S.id) return // another call took this id meanwhile
   S.id = id
+  Object.assign(S, stored)
+  scanTail = ''
   S.label = basename(S.cwd)
   S.lastActivity = 0
   S.keepWarm = false
@@ -675,6 +766,18 @@ async function followSessionId($) {
   H.file = H.lastFile = '' // the previous chat's handoff file is not this chat's
   H.announce = false
   await restoreSession($)
+}
+
+// A chat's compaction count and how far its transcript was read, from its live file: the module starts over
+// on a mod reload and in the new process of a reopened chat. With no record the transcript is read from its start.
+async function storedCompacts($, id) {
+  try {
+    const path = outsidePath('live', id)
+    const live = (await $.fs.exists(path)) ? JSON.parse(await $.fs.read(path)) : {}
+    return { compacts: Number(live.compacts) || 0, scanned: Number(live.scanned) || 0 }
+  } catch {
+    return { compacts: 0, scanned: 0 }
+  }
 }
 
 function outsidePath(dir, id) {
@@ -855,6 +958,8 @@ function statusText() {
   lines.push(`Toasts: ${settings.toasts ? 'on' : 'off'} (every band notification, errors included). Turn ${settings.toasts ? 'off' : 'on'}: /${n} toasts ${settings.toasts ? 'off' : 'on'}.`)
   lines.push(`Alerts: ${settings.alerts ? 'on' : 'off'} (a big cache about to go cold, another chat waiting on you). Turn ${settings.alerts ? 'off' : 'on'}: /${n} alerts ${settings.alerts ? 'off' : 'on'}.`)
   lines.push(`Cold-send guard: ${settings.guard ? 'on' : 'off'} for contexts over ${tokens(settings.bigTokens)} tokens.`)
+  const at = settings.compactHandoff
+  lines.push(`Compactions in this chat: ${S.compacts}. ${at > 0 ? `At ${at} the band runs the session handoff, then clears and continues. Change: /${n} compacts <n|off>.` : `No handoff by count. Turn on: /${n} compacts 10.`}`)
   lines.push(`Settings: /${n} ttl 5|60|auto, /${n} guard on|off, /${n} big 150k, /${n} alerts [on|off], /${n} toasts [on|off] (no value toggles). Also /${n} keepwarm [hours|off], /${n} board, /${n} handoff [continue].`)
   return lines.join('\n')
 }
@@ -887,6 +992,9 @@ async function settingsCommand($, args) {
   } else if (key === 'guard' || key === 'alerts' || key === 'toasts') {
     // no value toggles
     settings[key] = value === undefined ? !settings[key] : value !== 'off'
+  } else if (key === 'compacts') {
+    const n = value === 'off' ? 0 : Number.parseInt(value, 10)
+    if (n >= 0) settings.compactHandoff = n
   } else if (key === 'big') {
     const n = parseTokens(value)
     if (n) settings.bigTokens = n
@@ -909,6 +1017,8 @@ const SUBCOMMANDS = [
   ['board', 'Every local chat in one pane'],
   ['handoff', 'Write a session handoff, then clear and continue'],
   ['handoff continue', 'Clear this chat and continue with the ready handoff'],
+  ['compacts 10', 'Hand off, clear and continue once a chat was compacted this often'],
+  ['compacts off', 'Never hand off because of compactions'],
   ['guard on', 'Ask before a message rewrites a big cold cache'],
   ['guard off', 'Send to a big cold cache without asking'],
   ['big 150k', 'Context size from which the guard and alerts apply'],
@@ -916,7 +1026,7 @@ const SUBCOMMANDS = [
   ['ttl 5', 'Treat the cache window as 5 minutes'],
   ['ttl 60', 'Treat the cache window as 60 minutes'],
 ]
-const VALUES = { toasts: ['off', 'on'], alerts: ['on', 'off'], guard: ['on', 'off'], ttl: ['auto', '5', '60'], keepwarm: ['off', '1', '4', '8'], handoff: ['continue'] }
+const VALUES = { toasts: ['off', 'on'], alerts: ['on', 'off'], guard: ['on', 'off'], ttl: ['auto', '5', '60'], keepwarm: ['off', '1', '4', '8'], handoff: ['continue'], compacts: ['off', '10'] }
 
 export function commandSuggestions(text, cursor, cmd) {
   const m = String(text).slice(0, cursor).match(new RegExp(`^/${cmd}\\s+(.*)$`, 'i'))
@@ -960,11 +1070,13 @@ export function register(on) {
     S.label = basename(S.cwd)
     S.model = await $.session.model()
     // before any heartbeat rewrites the live file
+    Object.assign(S, await storedCompacts($, S.id))
+    scanTail = ''
     await restoreAuto($)
     await loadSettings($)
     await readRecording($)
     // immediate: one flag covers every subcommand; each one is safe mid-turn
-    names.cmd = (await registerCommand($, 'session-band', 'Session Band: status, notifications (toasts, alerts), keepwarm, board, handoff', '[toasts on|off] [alerts on|off] [keepwarm|board|handoff|guard|ttl|big ...]', true)) || names.cmd
+    names.cmd = (await registerCommand($, 'session-band', 'Session Band: status, notifications (toasts, alerts), keepwarm, board, handoff', '[toasts on|off] [alerts on|off] [keepwarm|board|handoff|compacts|guard|ttl|big ...]', true)) || names.cmd
     $.clock.every(HEARTBEAT_EVERY, () => tick($).catch(() => {}))
     $.clock.every(OUTSIDE_EVERY, () => outsideStep($).catch(() => {}))
     // Run the mods below first: the startup command list misses commands they register late.
@@ -1072,6 +1184,7 @@ export function register(on) {
     }
     S.ctx = total
     S.lastActivity = now
+    await readCompactions($)
     return result
   })
 

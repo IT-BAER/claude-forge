@@ -34,7 +34,12 @@ async function start($: any, on: any, extra: (on: any) => void = () => {}, seed:
   on('ui.toast', (_: any, e: any) => { toasts.push(e.text); return { value: undefined } })
   on('ui.invalidate', () => ({ value: undefined }))
   on('fs.exists', (_: any, e: any) => ({ value: norm(e.path) in files }))
-  on('fs.read', (_: any, e: any) => ({ value: files[norm(e.path)] ?? '' }))
+  // the test files are ASCII: a byte range is a character range
+  on('fs.read', (_: any, e: any) => ({ value: (files[norm(e.path)] ?? '').slice(e.offset ?? 0, e.length === undefined ? undefined : (e.offset ?? 0) + e.length) }))
+  on('fs.stat', (_: any, e: any) => {
+    if (!(norm(e.path) in files)) throw new Error('no such file')
+    return { value: { kind: 'file', size: files[norm(e.path)]!.length, mtimeMs: 0, isLink: false } }
+  })
   on('fs.write', (_: any, e: any) => { files[norm(e.path)] = e.text; return { value: undefined } })
   await $.session.start({ cwd: 'd:\\VSC\\demo', surface: null, isInteractive: true })
   const live = (id = 'sess-1') => JSON.parse(files[`${BASE}/live/${id}.json`]!)
@@ -547,19 +552,30 @@ test('a request after a compaction or /clear that writes the shorter context is 
   expect(live().ttlMin).toBe(60)
 })
 
+const TRANSCRIPT = (id = 'sess-1') => `D:/home/t/.claude/projects/d--VSC-demo/${id}.jsonl`
+// The transcript every startAuto chat opens with: one answer, its row complete
+const OPENING = JSON.stringify({ type: 'assistant', timestamp: new Date(NOW - 60000).toISOString(), message: { role: 'assistant' } }) + '\n'
+// The row a compaction of the main conversation leaves in the transcript
+const BOUNDARY = { parentUuid: null, isSidechain: false, type: 'system', subtype: 'compact_boundary', content: 'Conversation compacted', compactMetadata: { trigger: 'auto', preTokens: 368237 } }
+
 // Autonomous mode: the band's A toggle
 async function startAuto($: any, on: any, seed: Record<string, string> = {}) {
-  const transcript = JSON.stringify({ type: 'assistant', timestamp: new Date(NOW - 60000).toISOString(), message: { role: 'assistant' } })
+  const transcript = OPENING
   const submitted: string[] = []
   const shell = { value: { result: {}, text: '' } as any }
+  const usage = { value: { model: 'claude-opus-5-5', input_tokens: 1000, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } }
+  const called: string[] = []
   const ctx = await start($, on, (on) => {
     on('session.messages', () => ({ value: [{ role: 'assistant', text: 'ok', toolUses: [] }] }))
     on('prompt.submit', (_: any, e: any) => { submitted.push(e.text); return { text: e.text, context: e.context } })
     on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
     on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
-    on('tool.call', (_: any, e: any) => { if (e.tool === 'Write') files[HF] = handoffFile('active'); if (e.tool === 'Bash' || e.tool.startsWith('mcp__ccd_')) return shell.value; return { result: { text: '' } } })
+    on('tool.call', (_: any, e: any) => { called.push(e.tool); if (e.tool === 'Write') files[HF] = handoffFile('active'); if (e.tool === 'Bash' || e.tool.startsWith('mcp__ccd_')) return shell.value; return { result: { text: '' } } })
     on('ui.render', ($: any, e: any) => $.ui.resolve(e).Box({ children: [] }))
-  }, { 'D:/home/t/.claude/projects/d--VSC-demo/sess-1.jsonl': transcript, ...seed })
+    on('turn.step', async function* (_: any, e: any) {
+      return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage.value }
+    })
+  }, { [TRANSCRIPT()]: transcript, ...seed })
   const files = ctx.files
   const all = (n: any): any[] => (n && typeof n === 'object' ? [n, ...(n.children || []).flatMap(all)] : [])
   const band = async (surface: 'terminal' | 'desktop' = 'terminal') => {
@@ -583,7 +599,24 @@ async function startAuto($: any, on: any, seed: Record<string, string> = {}) {
     for (const c of calls) await $.tool.call(c)
     await $.turn.complete({ reason: 'answer', answer: 'Waiting for the package suite.', durationMs: 1, isAborted: false, turnId: id } as any)
   }
-  return { ...ctx, submitted, shell, band, toggle, handoffTurn, turn, all }
+  // One request of the main loop with that much input
+  let requests = 0
+  const request = async (tokens = 40000) => {
+    usage.value = { ...usage.value, cache_read_input_tokens: tokens - 1000 }
+    const s = $.turn.step({ turnId: 't1', index: requests++, model: 'claude-opus-5-5', messageCount: 1 } as any)
+    for await (const _ of s) { /* drain */ }
+    await s.result
+  }
+  // What Claude Code appends to the running chat's transcript
+  const wrote = (text: string) => { files[TRANSCRIPT(ctx.sid.value)] = (files[TRANSCRIPT(ctx.sid.value)] ?? '') + text }
+  // A compaction as the band sees it: its row in the transcript, read after the chat's next request
+  const compactions = async (n: number) => {
+    for (let i = 0; i < n; i++) {
+      wrote(JSON.stringify(BOUNDARY) + '\n')
+      await request()
+    }
+  }
+  return { ...ctx, submitted, shell, called, request, wrote, compactions, band, toggle, handoffTurn, turn, all }
 }
 
 const notification = (id: string) => `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n</task-notification>`
@@ -827,6 +860,122 @@ test('with A on, each prompt tells Claude nobody is at the keyboard and question
   expect(await context()).toEqual([])
 })
 
+// The compaction handoff: a chat that was compacted often enough hands off to a fresh one
+test('the 10th compaction of a chat runs the session handoff, the 9th does not', async ($, on) => {
+  const { ran, clock, live, toasts, compactions } = await startAuto($, on)
+  await compactions(9)
+  await clock.advance(100)
+  expect(live().compacts).toBe(9)
+  expect(ran).not.toContain('session-handoff')
+  await compactions(1)
+  await clock.advance(100)
+  expect(live().compacts).toBe(10)
+  expect(ran).toContain('session-handoff')
+  expect(toasts.some((t) => /^10 compactions in this chat/.test(t))).toBe(true)
+})
+
+test('the handoff the 10th compaction started is cleared and continued once, without A and without a question', async ($, on) => {
+  const { ran, clock, submitted, handoffTurn, live, called, compactions } = await startAuto($, on)
+  await $.turn.start({ turnId: 't1' } as any)
+  await compactions(10)
+  await clock.advance(100)
+  // the turn the compaction ran in is not the handoff turn
+  await $.turn.complete({ reason: 'answer', answer: 'Step done.', durationMs: 1, isAborted: false, turnId: 't1' } as any)
+  await clock.advance(6000)
+  expect(ran).not.toContain('clear')
+  await handoffTurn('t2', true)
+  await clock.advance(2999)
+  expect(ran).not.toContain('clear')
+  await clock.advance(1)
+  expect(ran.filter((c) => c === 'clear').length).toBe(1)
+  expect(submitted.filter((t) => t.startsWith('Continue from session handoff:'))).toEqual([`Continue from session handoff: read ${HF}, consume it with session-handoff, do not re-explore.`])
+  expect(called).not.toContain('AskUserQuestion')
+  expect(live().auto).toBe(false)
+  // a later handoff made by hand waits for c again
+  await handoffTurn('t3', true)
+  await clock.advance(6000)
+  expect(ran.filter((c) => c === 'clear').length).toBe(1)
+})
+
+test('only a compaction row of the main conversation counts, and a row still being written counts once it is whole', async ($, on) => {
+  const { ran, clock, live, request, wrote, compactions } = await startAuto($, on)
+  await compactions(9)
+  // a rewind: the next request carries far less input, the transcript has no compaction row
+  await request(200000)
+  await request(40000)
+  // a subagent's compaction, and a compaction row inside another row (as an object and as quoted text)
+  wrote(JSON.stringify({ ...BOUNDARY, isSidechain: true }) + '\n')
+  wrote(JSON.stringify({ type: 'user', toolUseResult: BOUNDARY, message: { role: 'user', content: JSON.stringify(BOUNDARY) } }) + '\n')
+  await request()
+  expect(live().compacts).toBe(9)
+  const row = JSON.stringify(BOUNDARY)
+  wrote(row.slice(0, 40))
+  await request()
+  expect(live().compacts).toBe(9)
+  wrote(row.slice(40) + '\n')
+  await request()
+  await clock.advance(100)
+  expect(live().compacts).toBe(10)
+  expect(ran.filter((c) => c === 'session-handoff').length).toBe(1)
+})
+
+for (const ended of [false, true]) {
+  test(`the compaction count comes back after ${ended ? 'the chat is reopened in a new process' : 'a mod reload'}`, async ($, on) => {
+    const { ran, clock, live, compactions } = await startAuto($, on, previous({ compacts: 9, scanned: OPENING.length, ended }))
+    expect(live().compacts).toBe(9)
+    await compactions(1)
+    await clock.advance(100)
+    expect(live().compacts).toBe(10)
+    expect(ran).toContain('session-handoff')
+  })
+}
+
+test('a chat the band has no count for takes it from its transcript, and hands off at its next compaction', async ($, on) => {
+  const old = OPENING + (JSON.stringify(BOUNDARY) + '\n' + OPENING).repeat(12)
+  const { ran, clock, live, compactions } = await startAuto($, on, { [TRANSCRIPT()]: old })
+  await clock.advance(100)
+  expect(live().compacts).toBe(12)
+  expect(live().scanned).toBe(old.length)
+  expect(ran).not.toContain('session-handoff')
+  await compactions(1)
+  await clock.advance(100)
+  expect(live().compacts).toBe(13)
+  expect(ran).toContain('session-handoff')
+})
+
+test('the chat after /clear starts its compaction count at 0', async ($, on) => {
+  const { ran, clock, live, sid, request, wrote, compactions } = await startAuto($, on)
+  await compactions(9)
+  await $.session.end({ reason: 'clear', sessionId: 'sess-1' } as any)
+  sid.value = 'sess-2'
+  await clock.advance(2000)
+  wrote(OPENING)
+  await request()
+  await clock.advance(31000)
+  expect(live('sess-2').compacts).toBe(0)
+  await compactions(1)
+  await clock.advance(100)
+  expect(live('sess-2').compacts).toBe(1)
+  expect(ran).not.toContain('session-handoff')
+})
+
+test('/session-band compacts sets at how many compactions the handoff runs, and off turns it off', async ($, on) => {
+  const { ran, clock, compactions } = await startAuto($, on)
+  const run = async (args: string) => ((await $.command.run({ command: 'session-band', args } as any)) as any).text
+  expect(await run('')).toMatch(/Compactions in this chat: 0\. At 10 the band runs the session handoff, then clears and continues\. Change: \/session-band compacts <n\|off>\./)
+  expect(await run('compacts off')).toMatch(/Compactions in this chat: 0\. No handoff by count\. Turn on: \/session-band compacts 10\./)
+  await compactions(10)
+  await clock.advance(100)
+  expect(ran).not.toContain('session-handoff')
+  expect(await run('compacts 12')).toMatch(/Compactions in this chat: 10\. At 12 the band runs/)
+  await compactions(1)
+  await clock.advance(100)
+  expect(ran).not.toContain('session-handoff')
+  await compactions(1)
+  await clock.advance(100)
+  expect(ran).toContain('session-handoff')
+})
+
 test('/session-band toasts off mutes the band\'s toasts, and /session-band toasts on brings them back', async ($, on) => {
   const { toggle, toasts } = await startAuto($, on)
   expect(((await $.command.run({ command: 'session-band', args: 'toasts off' } as any)) as any).text).toMatch(/Toasts: off /)
@@ -863,6 +1012,8 @@ test('typing /session-band and a letter suggests the subcommands with what they 
   expect(at('/session-band ttl ').length).toBe(0)
   expect(at('/session-band ttl 6').map((s) => s.text)).toEqual(['60'])
   expect(at('/session-band k').map((s) => s.text)).toEqual(['keepwarm', 'keepwarm off'])
+  expect(at('/session-band c').map((s) => s.text)).toEqual(['compacts 10', 'compacts off'])
+  expect(at('/session-band compacts o').map((s) => s.text)).toEqual(['off'])
   expect(at('/session-band toasts off x')).toEqual([])
   expect(at('/session-band')).toEqual([])
   expect(at('/other t')).toEqual([])
