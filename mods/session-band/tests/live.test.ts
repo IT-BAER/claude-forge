@@ -902,6 +902,66 @@ test('the handoff the 10th compaction started is cleared and continued once, wit
   expect(ran.filter((c) => c === 'clear').length).toBe(1)
 })
 
+test('the chat the compaction handoff continues in starts at 0, also when its first request comes before the 2 s tick', async ($, on) => {
+  const { ran, clock, live, sid, conversation, context, request, handoffTurn, compactions } = await startAuto($, on)
+  await compactions(10)
+  await clock.advance(100)
+  await handoffTurn('t2', true)
+  await clock.advance(3000)
+  expect(ran.filter((c) => c === 'clear').length).toBe(1)
+  // the band's own resume submit skips its prompt.submit hook: only the request shows the new chat
+  await $.session.end({ reason: 'clear', sessionId: 'sess-1' } as any)
+  sid.value = 'sess-2'
+  conversation.value = api(`Continue from session handoff: read ${HF}, consume it with session-handoff, do not re-explore.`)
+  context.tokens = undefined
+  await request()
+  await clock.advance(100)
+  expect(ran.filter((c) => c === 'session-handoff').length).toBe(1)
+  expect(live('sess-2').compacts).toBe(0)
+})
+
+test('a chat kept after its compaction handoff does not hand off again', async ($, on) => {
+  const { ran, clock, live, handoffTurn, compactions } = await startAuto($, on)
+  await compactions(10)
+  await clock.advance(100)
+  await handoffTurn('t2', true)
+  // a message typed before the clear makes the handoff out of date: the chat goes on
+  await $.prompt.submit({ text: 'keep going here', origin: { kind: 'composer' } } as any)
+  await clock.advance(6000)
+  expect(ran).not.toContain('clear')
+  await compactions(2)
+  await clock.advance(100)
+  expect(live().compacts).toBe(12)
+  expect(ran.filter((c) => c === 'session-handoff').length).toBe(1)
+})
+
+test('a handoff waiting for c holds the compaction handoff back', async ($, on) => {
+  const { ran, clock, handoffTurn, compactions } = await startAuto($, on)
+  await $.command.run({ command: 'session-band', args: 'handoff' } as any)
+  await clock.advance(100)
+  await handoffTurn('t1', true)
+  await clock.advance(6000)
+  await compactions(10)
+  await clock.advance(6000)
+  expect(ran.filter((c) => c === 'session-handoff').length).toBe(1)
+  expect(ran).not.toContain('clear')
+})
+
+for (const manualFirst of [false, true]) {
+  test(`a manual handoff typed ${manualFirst ? 'just before' : 'just after'} the compaction handoff starts runs once and asks before clearing`, async ($, on) => {
+    const { ran, clock, handoffTurn, compactions } = await startAuto($, on)
+    const manual = () => $.command.run({ command: 'session-band', args: 'handoff' } as any)
+    if (manualFirst) await manual()
+    await compactions(10)
+    if (!manualFirst) await manual()
+    await clock.advance(100)
+    expect(ran.filter((c) => c === 'session-handoff').length).toBe(1)
+    await handoffTurn('t2', true)
+    await clock.advance(6000)
+    expect(ran).not.toContain('clear')
+  })
+}
+
 test('a compaction counts at the main conversation\'s next request, not at a subagent\'s', async ($, on) => {
   const { ran, clock, live, request, compact, compactions } = await startAuto($, on)
   await compactions(9)

@@ -46,6 +46,7 @@ const S = {
   rateLimits: [],
   compacts: 0, // compactions of this chat's main conversation
   head: '', // headOf the conversation's first message, which a compaction replaces
+  handedOff: false, // the compaction handoff ran for this chat: it runs once per chat
 }
 
 // compactHandoff: at that many compactions of one chat the band hands off, clears and continues; 0 is never
@@ -333,6 +334,9 @@ async function liveTokens($) {
 // Runs after a main-loop request that started with no live context tokens. A chat the band has no first
 // message for starts counting from the one it has now.
 async function noteCompaction($) {
+  // the band's own resume submit skips its prompt.submit hook: this request may be the new chat's first sign
+  await followSessionId($)
+  if (!S.id) return
   const id = S.id
   let messages = []
   try {
@@ -345,16 +349,18 @@ async function noteCompaction($) {
   const known = Boolean(S.head)
   S.head = head
   if (known) S.compacts += 1
+  // once per chat, and not over a handoff that is queued or waits for c
+  const handOff = known && settings.compactHandoff > 0 && S.compacts >= settings.compactHandoff && !S.handedOff && !H.text && !H.armed && !handoffPending
+  if (handOff) S.handedOff = true
   try {
     await heartbeat($, true)
   } catch {
     // the request is done: a failed status write must not fail its hook
   }
-  if (known && settings.compactHandoff > 0 && S.compacts >= settings.compactHandoff && !H.armed && !handoffPending) {
+  if (handOff) {
     toast($, `${S.compacts} compactions in this chat: writing a session handoff, then clearing and continuing in a fresh chat.`, { timeoutMs: 15000 })
-    H.askAfter = 'continue'
     // off the hook: a command started inside a hook the session is waiting on is refused
-    $.clock.after(50, () => runHandoff($).catch(() => {}))
+    $.clock.after(50, () => runHandoff($, 'continue').catch(() => {}))
   }
 }
 
@@ -436,12 +442,15 @@ async function clearAndContinue($) {
 }
 
 // Runs the /session-handoff skill as if you typed it. The engine queues it
-// until Claude finishes the current turn.
-async function runHandoff($) {
-  if (handoffPending) {
+// until Claude finishes the current turn. askAfter: H.askAfter for the handoff it makes.
+async function runHandoff($, askAfter = false) {
+  if (handoffPending || H.armed) {
+    // one handoff for both: a question asked for wins over the compaction handoff's clear without one
+    if (askAfter === true) H.askAfter = true
     toast($, 'Session handoff is already queued.')
     return
   }
+  H.askAfter = askAfter
   try {
     const commands = await $.command.list()
     const cmd = commands.find((c) => c.name === 'session-handoff') || commands.find((c) => HANDOFF_SKILL.test(c.name))
@@ -604,6 +613,7 @@ function myHeartbeat() {
     lastTurnEnd: S.lastTurnEnd,
     compacts: S.compacts,
     head: S.head,
+    handedOff: S.handedOff,
     updatedAt: now,
   }
 }
@@ -754,9 +764,9 @@ async function storedCompacts($, id) {
   try {
     const path = outsidePath('live', id)
     const live = (await $.fs.exists(path)) ? JSON.parse(await $.fs.read(path)) : {}
-    return { compacts: Number(live.compacts) || 0, head: String(live.head || '') }
+    return { compacts: Number(live.compacts) || 0, head: String(live.head || ''), handedOff: live.handedOff === true }
   } catch {
-    return { compacts: 0, head: '' }
+    return { compacts: 0, head: '', handedOff: false }
   }
 }
 
@@ -960,8 +970,7 @@ async function handoffCommand($, arg) {
     $.clock.after(50, () => clearAndContinue($).catch(() => {}))
     return { text: 'Clearing this chat and continuing with the handoff.' }
   }
-  H.askAfter = true
-  $.clock.after(50, () => runHandoff($).catch(() => {}))
+  $.clock.after(50, () => runHandoff($, true).catch(() => {}))
   return { text: 'Running the session handoff. When it finishes, you can clear this chat and continue with it.' }
 }
 
@@ -1073,6 +1082,8 @@ export function register(on) {
       await writeLive($, myHeartbeat(), true)
       endedId = S.id
       S.id = ''
+      // the ended chat's: the next chat loads its own in followSessionId
+      Object.assign(S, { compacts: 0, head: '', handedOff: false })
     }
     return next(e)
   })
