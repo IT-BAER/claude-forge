@@ -35,7 +35,20 @@ async function start($: any, on: any, extra: (on: any) => void = () => {}, seed:
   on('ui.toast', (_: any, e: any) => { toasts.push(e.text); return { value: undefined } })
   on('ui.invalidate', () => ({ value: undefined }))
   on('fs.exists', (_: any, e: any) => ({ value: norm(e.path) in files }))
-  on('fs.read', (_: any, e: any) => ({ value: files[norm(e.path)] ?? '' }))
+  const bytes = (text: string) => new TextEncoder().encode(text)
+  on('fs.stat', (_: any, e: any) => {
+    const text = files[norm(e.path)]
+    if (text === undefined) throw new Error(`ENOENT: ${e.path}`)
+    return { value: { kind: 'file', size: bytes(text).length, mtimeMs: 0, isLink: false } }
+  })
+  // as the engine reads: a byte range when asked, and no answer over 4 MiB
+  on('fs.read', (_: any, e: any) => {
+    const all = bytes(files[norm(e.path)] ?? '')
+    const from = e.offset ?? 0
+    const part = all.subarray(from, e.length === undefined ? all.length : from + e.length)
+    if (part.length > 4 * 1024 * 1024) throw new Error(`${e.path}: the answer would be over 4 MiB`)
+    return { value: new TextDecoder().decode(part) }
+  })
   on('fs.write', (_: any, e: any) => { files[norm(e.path)] = e.text; return { value: undefined } })
   await $.session.start({ cwd: 'd:\\VSC\\demo', surface: null, isInteractive: true })
   const live = (id = 'sess-1') => JSON.parse(files[`${BASE}/live/${id}.json`]!)
@@ -135,13 +148,27 @@ test('the chat that clear and continue ends is not left clearing in its live fil
   files[CMD] = JSON.stringify({ cmd: 'continue', at: NOW })
   const advanced = clock.advance(2000)
   for (let i = 0; i < 200 && !ran.includes('clear'); i++) await new Promise((r) => setTimeout(r, 5))
-  expect(ran).toContain('clear')
-  await $.session.end({ reason: 'clear', sessionId: 'sess-1' } as any)
-  sid.value = 'sess-2'
-  release()
+  try {
+    expect(ran).toContain('clear')
+    await $.session.end({ reason: 'clear', sessionId: 'sess-1' } as any)
+    sid.value = 'sess-2'
+  } finally {
+    release()
+  }
   await advanced
   expect(live().ended).toBe(true)
   expect(live().handoff).toBe('idle')
+})
+
+test('a reopened chat whose transcript is over 4 MiB still gets its cache time', async ($, on) => {
+  const at = NOW - 60000
+  const row = (n: number) => JSON.stringify({ type: 'user', message: { role: 'user', content: 'x'.repeat(n) } })
+  // the last response sits under a big tool result, both past a 1 MiB range edge
+  const transcript = [row(5 * 1024 * 1024), JSON.stringify({ type: 'assistant', timestamp: new Date(at).toISOString(), message: { role: 'assistant' } }), row(2 * 1024 * 1024)].join('\n') + '\n'
+  const { live } = await start($, on, (on) => {
+    on('session.messages', () => ({ value: [{ role: 'assistant', text: 'ok', toolUses: [] }] }))
+  }, { 'D:/home/t/.claude/projects/d--VSC-demo/sess-1.jsonl': transcript })
+  expect(live().lastActivity).toBe(at)
 })
 
 // A reopened chat is a process started with --resume: only session.start fires
@@ -359,12 +386,16 @@ test('rows of the mods beneath sit above the band row, one cell apart on desktop
     on('session.messages', () => ({ value: [{ role: 'assistant', text: 'ok', toolUses: [] }] }))
     on('ui.render', ($: any, e: any) => $.ui.resolve(e).Box({ key: 'beneath', children: [] }))
   }, { 'D:/home/t/.claude/projects/d--VSC-demo/sess-1.jsonl': transcript })
+  const all = (n: any): any[] => (n && typeof n === 'object' ? [n, ...(n.children || []).flatMap(all)] : [])
   for (const [surface, gap] of [['terminal', 0], ['desktop', 1]] as const) {
     const ui = await $.ui.mount({ plugin: 'session-band', surface, component: 'AbovePrompt', props: {} as any })
-    const drawn: any = await ui.drawn()
+    // since 2.1.334 the drawing stacks one row per plugin (AbovePromptList); the band's is the one holding its row
+    const drawn = all(await ui.drawn()).find((n) => n.type === 'Box' && (n.children || []).some((c: any) => c.props?.justifyContent === 'space-between'))
     expect(drawn.props.rowGap).toBe(gap)
     const shown = drawn.children.filter((n: any) => n.props?.display !== 'none')
-    expect(shown.map((n: any) => n.props?.key === 'beneath' ? 'beneath' : n.props?.justifyContent)).toEqual(['beneath', 'space-between'])
+    // what next(e) answered: the Box itself, or since 2.1.334 the engine's reference to it
+    const beneath = (n: any) => n.props?.key === 'beneath' || n.type === 'engine'
+    expect(shown.map((n: any) => beneath(n) ? 'beneath' : n.props?.justifyContent)).toEqual(['beneath', 'space-between'])
     await ui.unmount()
   }
 })
@@ -485,7 +516,8 @@ test('per-model weekly windows (Fable) come from the usage endpoint into the ban
   expect(asked.length).toBe(1)
 })
 
-test('the band keeps cooling and cold restarts short and puts the full text in hover help', async ($, on) => {
+// 57 minutes of 2 s ticks: thousands of hook calls, more than 5 s on a busy machine
+test('the band keeps cooling and cold restarts short and puts the full text in hover help', { timeoutMs: 20000 }, async ($, on) => {
   const transcript = JSON.stringify({ type: 'assistant', timestamp: new Date(NOW - 70 * 60000).toISOString(), message: { role: 'assistant' } })
   const { clock } = await start($, on, (on) => {
     on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 90000, window: 200000 }, rateLimits: [], cost: { usd: 1 } } }))
@@ -585,6 +617,7 @@ async function startAuto($: any, on: any, seed: Record<string, string> = {}, ope
   const shell = { value: { result: {}, text: '' } as any }
   const usage = { value: { model: 'claude-opus-5-5', input_tokens: 1000, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } }
   const called: string[] = []
+  const stepAnswer = { value: 'ok' } // the visible text of the next main-loop request
   const ctx = await start($, on, (on) => {
     on('session.messages', (_: any, e: any) => ({ value: e && e.as === 'api' ? conversation.value : [{ role: 'assistant', text: 'ok', toolUses: [] }] }))
     on('session.usage', () => ({ value: { context: { tokens: context.tokens } } }))
@@ -595,7 +628,7 @@ async function startAuto($: any, on: any, seed: Record<string, string> = {}, ope
     on('ui.render', ($: any, e: any) => $.ui.resolve(e).Box({ children: [] }))
     on('turn.step', async function* (_: any, e: any) {
       if (!e.agentId) context.tokens = usage.value.input_tokens + usage.value.cache_read_input_tokens + usage.value.cache_creation_input_tokens
-      return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage.value }
+      return { turnId: e.turnId, index: e.index, answer: stepAnswer.value, toolUses: [], stopReason: 'end_turn', usage: usage.value }
     })
   }, { 'D:/home/t/.claude/projects/d--VSC-demo/sess-1.jsonl': transcript, ...seed })
   const files = ctx.files
@@ -643,7 +676,9 @@ async function startAuto($: any, on: any, seed: Record<string, string> = {}, ope
       await request()
     }
   }
-  return { ...ctx, submitted, shell, called, conversation, context, request, compact, compactions, band, toggle, handoffTurn, turn, all }
+  // What Claude reads after a tool result (of a subagent's tool with agentId)
+  const told = async (agentId?: string) => ((await $.tool.call({ tool: 'Read', file_path: 'a.txt', agentId } as any)) as any).context ?? []
+  return { ...ctx, submitted, shell, called, conversation, context, request, compact, compactions, band, toggle, handoffTurn, turn, all, told, stepAnswer }
 }
 
 const notification = (id: string) => `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n</task-notification>`
@@ -738,7 +773,8 @@ test('with A on, a shell its timeout moved to the background holds A until its n
   expect(toasts.some((t) => /^Autonomous mode off: the turn ended without a handoff/.test(t))).toBe(true)
 })
 
-test('with A on, a background shell whose notification never came stops holding A after 2 hours', async ($, on) => {
+// two hours of 2 s ticks: more than 5 s on a busy machine
+test('with A on, a background shell whose notification never came stops holding A after 2 hours', { timeoutMs: 20000 }, async ($, on) => {
   const { clock, shell, toggle, turn, live } = await startAuto($, on)
   await toggle()
   shell.value = { result: { stdout: '', backgroundTaskId: 'b9' }, text: 'Command running in background with ID: b9.' }
@@ -887,41 +923,128 @@ test('with A on, each prompt tells Claude nobody is at the keyboard and question
   expect(await context()).toEqual([])
 })
 
-// The compaction handoff: a chat that was compacted often enough hands off to a fresh one
-test('the 10th compaction of a chat runs the session handoff, the 9th does not', async ($, on) => {
-  const { ran, clock, live, toasts, compactions } = await startAuto($, on)
+// The compaction handoff: a chat that was compacted often enough hands off to a fresh one, at a breakpoint Claude picks
+const DUE = /compacted \d+ times.*clean breakpoint.*session-handoff skill/s
+
+test('the 10th compaction of a chat makes a handoff due and tells Claude, the 9th does not', async ($, on) => {
+  const { ran, clock, live, toasts, compactions, told } = await startAuto($, on)
   await compactions(9)
   await clock.advance(100)
   expect(live().compacts).toBe(9)
-  expect(ran).not.toContain('session-handoff')
+  expect(live().handoffDue).toBe(false)
+  expect(await told()).toEqual([])
   await compactions(1)
-  await clock.advance(100)
+  await clock.advance(6000)
   expect(live().compacts).toBe(10)
-  expect(ran).toContain('session-handoff')
-  expect(toasts.some((t) => /^10 compactions in this chat/.test(t))).toBe(true)
+  expect(live().handoffDue).toBe(true)
+  // Claude picks the breakpoint: the band runs no handoff by itself
+  expect(ran).not.toContain('session-handoff')
+  expect(toasts.some((t) => /^10 compactions in this chat: Claude writes a session handoff at its next clean breakpoint/.test(t))).toBe(true)
+  const note = await told()
+  expect(note.length).toBe(1)
+  expect(note[0]).toMatch(/compacted 10 times/)
+  // a general "no handoff for context size" rule must not outweigh what the user turned on
+  expect(note[0]).toMatch(/The user set it up with \/session-band compacts/)
+  expect(note[0]).toMatch(DUE)
 })
 
-test('the handoff the 10th compaction started is cleared and continued once, without A and without a question', async ($, on) => {
-  const { ran, clock, submitted, handoffTurn, live, called, compactions } = await startAuto($, on)
+test('a due handoff is told on the first tool call of a turn, again after a compaction, with each prompt, and never to a subagent', async ($, on) => {
+  const { compactions, told } = await startAuto($, on)
   await $.turn.start({ turnId: 't1' } as any)
   await compactions(10)
-  await clock.advance(100)
-  // the turn the compaction ran in is not the handoff turn
+  expect(await told('agent-1')).toEqual([])
+  expect((await told()).length).toBe(1)
+  expect(await told()).toEqual([])
+  // a subagent's turn is not a new turn of the chat
+  await $.turn.start({ turnId: 'a1', agentId: 'agent-1' } as any)
+  expect(await told()).toEqual([])
+  await compactions(1)
+  expect((await told())[0]).toMatch(/compacted 11 times/)
   await $.turn.complete({ reason: 'answer', answer: 'Step done.', durationMs: 1, isAborted: false, turnId: 't1' } as any)
+  const ctx = ((await $.prompt.submit({ text: 'next', origin: { kind: 'composer' } } as any)) as any).context ?? []
+  expect(ctx.filter((c: string) => DUE.test(c)).length).toBe(1)
+  await $.turn.start({ turnId: 't2' } as any)
+  expect((await told()).length).toBe(1)
+})
+
+for (const via of ['file', 'skill'] as const) {
+  test(`a handoff Claude writes ${via === 'file' ? 'to a file' : 'through the skill into its answer'} while one is due is cleared and continued once, without A and without a question`, async ($, on) => {
+    const { ran, clock, submitted, handoffTurn, live, called, compactions } = await startAuto($, on)
+    await $.turn.start({ turnId: 't1' } as any)
+    await compactions(10)
+    await clock.advance(100)
+    // a turn that ends without a handoff: Claude has not reached its breakpoint yet
+    await $.turn.complete({ reason: 'answer', answer: 'Step done.', durationMs: 1, isAborted: false, turnId: 't1' } as any)
+    await clock.advance(6000)
+    expect(ran).not.toContain('clear')
+    expect(live().handoffDue).toBe(true)
+    if (via === 'file') await handoffTurn('t2', true)
+    else {
+      await $.turn.start({ turnId: 't2' } as any)
+      await $.tool.call({ tool: 'Skill', skill: 'session-band:session-handoff' } as any)
+      await $.turn.complete({ reason: 'answer', answer: '# Session Handoff\n' + 'y'.repeat(300), durationMs: 1, isAborted: false, turnId: 't2' } as any)
+    }
+    await clock.advance(2999)
+    expect(ran).not.toContain('clear')
+    await clock.advance(1)
+    expect(ran.filter((c) => c === 'clear').length).toBe(1)
+    expect(submitted.filter((t) => /^(Continue from|Handoff from my previous) session/.test(t)).length).toBe(1)
+    if (via === 'file') expect(submitted).toContain(`Continue from session handoff: read ${HF}, consume it with session-handoff, do not re-explore.`)
+    expect(called).not.toContain('AskUserQuestion')
+    expect(ran).not.toContain('session-handoff')
+    expect(live().auto).toBe(false)
+    expect(live().handoffDue).toBe(false)
+    // a later handoff made by hand waits for c again
+    await handoffTurn('t3', true)
+    await clock.advance(6000)
+    expect(ran.filter((c) => c === 'clear').length).toBe(1)
+  })
+}
+
+for (const long of [false, true]) {
+  test(`a due handoff written through the chat-only skill is taken from its step when a Stop hook ends the turn on a ${long ? 'long' : 'short'} tail`, async ($, on) => {
+    const { ran, clock, live, compactions, request, stepAnswer, submitted } = await startAuto($, on)
+    await $.turn.start({ turnId: 't1' } as any)
+    await compactions(10)
+    await $.tool.call({ tool: 'Skill', skill: 'session-band:session-handoff' } as any)
+    stepAnswer.value = '# Session Handoff: the task\n' + 'z'.repeat(300)
+    await request()
+    // a later step's long text is no handoff either
+    stepAnswer.value = long ? 'Both steps are done. '.repeat(20) : 'ok'
+    await request()
+    const tail = long ? 'wiki: skipped. ' + 'The task is done and count.txt holds 4000. '.repeat(8) : 'wiki: skipped, nothing durable.'
+    await $.turn.complete({ reason: 'answer', answer: tail, durationMs: 1, isAborted: false, turnId: 't1' } as any)
+    await clock.advance(3000)
+    expect(ran.filter((c) => c === 'clear').length).toBe(1)
+    expect(submitted.some((t) => t.includes('# Session Handoff: the task'))).toBe(true)
+    expect(live().handoffDue).toBe(false)
+  })
+}
+
+test('a handoff write that was too short to take does not make the next chat\'s handoff clear unasked', async ($, on) => {
+  const SHORT = 'D:/p/handoffs/short.md'
+  const { ran, clock, sid, conversation, context, request, compactions } = await startAuto($, on, { [SHORT]: 'tiny' })
+  await $.turn.start({ turnId: 't1' } as any)
+  await compactions(10)
+  await $.tool.call({ tool: 'Edit', file_path: SHORT } as any)
+  await $.turn.complete({ reason: 'answer', answer: 'Step done.', durationMs: 1, isAborted: false, turnId: 't1' } as any)
+  // the user clears the chat by hand, and later asks for a handoff in the new one
+  await $.session.end({ reason: 'clear', sessionId: 'sess-1' } as any)
+  sid.value = 'sess-2'
+  conversation.value = api('A new chat.')
+  context.tokens = undefined
+  await request()
+  await $.turn.start({ turnId: 't2' } as any)
+  await $.tool.call({ tool: 'Skill', skill: 'session-handoff' } as any)
+  await $.turn.complete({ reason: 'answer', answer: '# Session Handoff\n' + 'y'.repeat(300), durationMs: 1, isAborted: false, turnId: 't2' } as any)
   await clock.advance(6000)
   expect(ran).not.toContain('clear')
-  await handoffTurn('t2', true)
-  await clock.advance(2999)
-  expect(ran).not.toContain('clear')
-  await clock.advance(1)
-  expect(ran.filter((c) => c === 'clear').length).toBe(1)
-  expect(submitted.filter((t) => t.startsWith('Continue from session handoff:'))).toEqual([`Continue from session handoff: read ${HF}, consume it with session-handoff, do not re-explore.`])
-  expect(called).not.toContain('AskUserQuestion')
-  expect(live().auto).toBe(false)
-  // a later handoff made by hand waits for c again
-  await handoffTurn('t3', true)
-  await clock.advance(6000)
-  expect(ran.filter((c) => c === 'clear').length).toBe(1)
+})
+
+test('a due handoff comes back after a mod reload and is told again', async ($, on) => {
+  const { live, told } = await startAuto($, on, previous({ compacts: 10, head: headOf(OPENING), handedOff: true, handoffDue: true }))
+  expect(live().handoffDue).toBe(true)
+  expect((await told())[0]).toMatch(/compacted 10 times/)
 })
 
 test('the chat the compaction handoff continues in starts at 0, also when its first request comes before the 2 s tick', async ($, on) => {
@@ -938,27 +1061,29 @@ test('the chat the compaction handoff continues in starts at 0, also when its fi
   context.tokens = undefined
   await request()
   await clock.advance(100)
-  expect(ran.filter((c) => c === 'session-handoff').length).toBe(1)
   expect(live('sess-2').compacts).toBe(0)
+  expect(live('sess-2').handoffDue).toBe(false)
 })
 
 test('a chat kept after its compaction handoff does not hand off again', async ($, on) => {
-  const { ran, clock, live, handoffTurn, compactions } = await startAuto($, on)
+  const { ran, clock, live, handoffTurn, compactions, told } = await startAuto($, on)
   await compactions(10)
   await clock.advance(100)
   await handoffTurn('t2', true)
   // a message typed before the clear makes the handoff out of date: the chat goes on
-  await $.prompt.submit({ text: 'keep going here', origin: { kind: 'composer' } } as any)
+  const ctx = ((await $.prompt.submit({ text: 'keep going here', origin: { kind: 'composer' } } as any)) as any).context ?? []
+  expect(ctx.some((c: string) => DUE.test(c))).toBe(false)
   await clock.advance(6000)
   expect(ran).not.toContain('clear')
   await compactions(2)
   await clock.advance(100)
   expect(live().compacts).toBe(12)
-  expect(ran.filter((c) => c === 'session-handoff').length).toBe(1)
+  expect(live().handoffDue).toBe(false)
+  expect(await told()).toEqual([])
 })
 
 test('a handoff waiting for c holds the compaction handoff back', async ($, on) => {
-  const { ran, clock, handoffTurn, compactions } = await startAuto($, on)
+  const { ran, clock, live, handoffTurn, compactions, told } = await startAuto($, on)
   await $.command.run({ command: 'session-band', args: 'handoff' } as any)
   await clock.advance(100)
   await handoffTurn('t1', true)
@@ -967,10 +1092,12 @@ test('a handoff waiting for c holds the compaction handoff back', async ($, on) 
   await clock.advance(6000)
   expect(ran.filter((c) => c === 'session-handoff').length).toBe(1)
   expect(ran).not.toContain('clear')
+  expect(live().handoffDue).toBe(false)
+  expect(await told()).toEqual([])
 })
 
 for (const manualFirst of [false, true]) {
-  test(`a manual handoff typed ${manualFirst ? 'just before' : 'just after'} the compaction handoff starts runs once and asks before clearing`, async ($, on) => {
+  test(`a manual handoff typed ${manualFirst ? 'just before' : 'just after'} the compaction handoff is due runs once and asks before clearing`, async ($, on) => {
     const { ran, clock, handoffTurn, compactions } = await startAuto($, on)
     const manual = () => $.command.run({ command: 'session-band', args: 'handoff' } as any)
     if (manualFirst) await manual()
@@ -992,17 +1119,17 @@ test('a compaction counts at the main conversation\'s next request, not at a sub
   await request(40000, 'agent-1')
   await clock.advance(100)
   expect(live().compacts).toBe(9)
-  expect(ran).not.toContain('session-handoff')
+  expect(live().handoffDue).toBe(false)
   await request()
   await request()
   await clock.advance(100)
   expect(live().compacts).toBe(10)
-  expect(ran.filter((c) => c === 'session-handoff').length).toBe(1)
+  expect(live().handoffDue).toBe(true)
 })
 
 for (const ended of [false, true]) {
   test(`the compaction count comes back after ${ended ? 'the chat is reopened in a new process' : 'a mod reload'}`, async ($, on) => {
-    const { ran, clock, live, request, compactions } = await startAuto($, on, previous({ compacts: 9, head: headOf(OPENING), ended }))
+    const { clock, live, request, compactions } = await startAuto($, on, previous({ compacts: 9, head: headOf(OPENING), ended }))
     expect(live().compacts).toBe(9)
     await request()
     await clock.advance(100)
@@ -1010,20 +1137,20 @@ for (const ended of [false, true]) {
     await compactions(1)
     await clock.advance(100)
     expect(live().compacts).toBe(10)
-    expect(ran).toContain('session-handoff')
+    expect(live().handoffDue).toBe(true)
   })
 }
 
 test('a compaction while the band was not loaded counts at the chat\'s first request', async ($, on) => {
-  const { ran, clock, live, request } = await startAuto($, on, previous({ compacts: 9, head: headOf(OPENING), ended: true }), summary(1))
+  const { clock, live, request } = await startAuto($, on, previous({ compacts: 9, head: headOf(OPENING), ended: true }), summary(1))
   await request()
   await clock.advance(100)
   expect(live().compacts).toBe(10)
-  expect(ran).toContain('session-handoff')
+  expect(live().handoffDue).toBe(true)
 })
 
 test('a chat the band has no record for counts from its first request on', async ($, on) => {
-  const { ran, clock, live, request, compactions } = await startAuto($, on, {}, summary(0))
+  const { clock, live, request, compactions } = await startAuto($, on, {}, summary(0))
   await request()
   await clock.advance(100)
   expect(live().compacts).toBe(0)
@@ -1031,11 +1158,11 @@ test('a chat the band has no record for counts from its first request on', async
   await compactions(1)
   await clock.advance(100)
   expect(live().compacts).toBe(1)
-  expect(ran).not.toContain('session-handoff')
+  expect(live().handoffDue).toBe(false)
 })
 
 test('the chat after /clear starts its compaction count at 0', async ($, on) => {
-  const { ran, clock, live, sid, conversation, context, request, compactions } = await startAuto($, on)
+  const { clock, live, sid, conversation, context, request, compactions } = await startAuto($, on)
   await compactions(9)
   await $.session.end({ reason: 'clear', sessionId: 'sess-1' } as any)
   sid.value = 'sess-2'
@@ -1048,24 +1175,28 @@ test('the chat after /clear starts its compaction count at 0', async ($, on) => 
   await compactions(1)
   await clock.advance(100)
   expect(live('sess-2').compacts).toBe(1)
-  expect(ran).not.toContain('session-handoff')
+  expect(live('sess-2').handoffDue).toBe(false)
 })
 
-test('/session-band compacts sets at how many compactions the handoff runs, and off turns it off', async ($, on) => {
-  const { ran, clock, compactions } = await startAuto($, on)
+test('/session-band compacts sets at how many compactions the handoff is due, and off turns it off', async ($, on) => {
+  const { clock, live, compactions, told } = await startAuto($, on)
   const run = async (args: string) => ((await $.command.run({ command: 'session-band', args } as any)) as any).text
-  expect(await run('')).toMatch(/Compactions in this chat: 0\. At 10 the band runs the session handoff, then clears and continues\. Change: \/session-band compacts <n\|off>\./)
+  expect(await run('')).toMatch(/Compactions in this chat: 0\. At 10 Claude writes a session handoff at its next clean breakpoint, then the band clears and continues\. Change: \/session-band compacts <n\|off>\./)
   expect(await run('compacts off')).toMatch(/Compactions in this chat: 0\. No handoff by count\. Turn on: \/session-band compacts 10\./)
   await compactions(10)
   await clock.advance(100)
-  expect(ran).not.toContain('session-handoff')
-  expect(await run('compacts 12')).toMatch(/Compactions in this chat: 10\. At 12 the band runs/)
+  expect(live().handoffDue).toBe(false)
+  expect(await run('compacts 12')).toMatch(/Compactions in this chat: 10\. At 12 Claude writes/)
   await compactions(1)
   await clock.advance(100)
-  expect(ran).not.toContain('session-handoff')
+  expect(live().handoffDue).toBe(false)
   await compactions(1)
   await clock.advance(100)
-  expect(ran).toContain('session-handoff')
+  expect(live().handoffDue).toBe(true)
+  expect(await run('')).toMatch(/Compactions in this chat: 12\. A handoff is due: Claude was told to write it at its next clean breakpoint\./)
+  // off also stops telling Claude about a handoff already due
+  await run('compacts off')
+  expect(await told()).toEqual([])
 })
 
 test('/session-band toasts off mutes the band\'s toasts, and /session-band toasts on brings them back', async ($, on) => {

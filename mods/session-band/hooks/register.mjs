@@ -15,6 +15,7 @@ import { makeMasker } from './privacy.mjs'
 const MIN = 60000
 const HEARTBEAT_EVERY = 30000
 const OUTSIDE_EVERY = 2000 // command files and handoff state for the VS Code extension
+const TAIL_READ = 1024 * 1024 // one range of the transcript read back from its end
 const PANE = 'cache-board'
 
 // This session
@@ -46,7 +47,8 @@ const S = {
   rateLimits: [],
   compacts: 0, // compactions of this chat's main conversation
   head: '', // headOf the conversation's first message, which a compaction replaces
-  handedOff: false, // the compaction handoff ran for this chat: it runs once per chat
+  handedOff: false, // the compaction handoff was due for this chat: it is due once per chat
+  handoffDue: false, // Claude is told to write the compaction handoff at its next clean breakpoint
 }
 
 // compactHandoff: at that many compactions of one chat the band hands off, clears and continues; 0 is never
@@ -81,6 +83,7 @@ const H = {
   notTurn: '', // a turn already running when the handoff was queued: not the handoff's
   askAfter: false, // once the handoff is in: true asks "clear and continue?" (/session-band handoff), 'continue' does it unasked (the compaction handoff)
   text: '',
+  stepText: '', // the handoff turn's last answer text of handoff length: a Stop hook can end the turn on a short tail
   path: '',
   file: '', // a handoff file Claude wrote with Write/Edit this turn (no button, no command)
   lastFile: '', // the last handoff file written this session: the fallback when a handoff turn ends on a short answer
@@ -100,7 +103,10 @@ const AUTO_GRACE = 3000 // after the turn end: turn.complete is still taking the
 const AUTO_PROMPT = 'Autonomous mode is on: nobody is at the keyboard. Do not ask the user or wait for approval, "proceed" or "go". Where you would ask or offer a choice, decide with your own recommendation and continue.'
 const AUTO_ASK = 'Autonomous mode is on and nobody can answer. Pick your recommended option for each question and continue.'
 // Per-prompt context: the built-in cc-plugin-sec-default skips prompt.compose for installed mods
-const withAuto = (e) => (auto ? { ...e, context: [...(e.context ?? []), AUTO_PROMPT] } : e)
+function withNotes(e) {
+  const notes = [...(auto ? [AUTO_PROMPT] : []), ...(dueNow() ? [dueNote()] : [])]
+  return notes.length ? { ...e, context: [...(e.context ?? []), ...notes] } : e
+}
 // Every band toast; /session-band toasts off mutes them all, errors included (the band still shows the state)
 function toast($, text, opts) {
   if (settings.toasts) $.ui.toast(text, opts)
@@ -263,6 +269,7 @@ async function captureHandoffFile($, path = H.file, early = false) {
 function armHandoff(insideTurn) {
   H.armed = true
   H.notTurn = insideTurn ? '' : S.working ? S.turnId : ''
+  H.stepText = ''
 }
 
 // The handoff without any preamble Claude put before its heading
@@ -271,6 +278,8 @@ function handoffBody(answer) {
   const i = text.indexOf('# Session Handoff')
   return i > 0 ? text.slice(i) : text
 }
+// The handoff among a turn's texts: one with the skill's heading first, else the first long enough
+const pickHandoff = (...texts) => texts.find((t) => t.length >= 200 && t.startsWith('# Session Handoff')) || texts.find((t) => t.length >= 200) || ''
 
 function fileStamp(ms) {
   const d = new Date(ms)
@@ -290,7 +299,8 @@ async function captureHandoff($, e) {
   H.notTurn = ''
   const askAfter = H.askAfter
   H.askAfter = false
-  const body = e.reason === 'answer' ? handoffBody(e.answer) : ''
+  const body = e.reason !== 'answer' ? '' : pickHandoff(handoffBody(e.answer), H.stepText)
+  H.stepText = ''
   if (body.length < 200) {
     // A Stop hook can end the turn on a short tail; the skill's file still holds the handoff
     H.askAfter = askAfter
@@ -351,21 +361,27 @@ async function noteCompaction($) {
   if (known) S.compacts += 1
   // once per chat, and not over a handoff that is queued or waits for c
   const handOff = known && settings.compactHandoff > 0 && S.compacts >= settings.compactHandoff && !S.handedOff && !H.text && !H.armed && !handoffPending
-  if (handOff) S.handedOff = true
+  if (handOff) S.handedOff = S.handoffDue = true
   try {
     await heartbeat($, true)
   } catch {
     // the request is done: a failed status write must not fail its hook
   }
-  if (handOff) {
-    toast($, `${S.compacts} compactions in this chat: writing a session handoff, then clearing and continuing in a fresh chat.`, { timeoutMs: 15000 })
-    // off the hook: a command started inside a hook the session is waiting on is refused
-    $.clock.after(50, () => runHandoff($, 'continue').catch(() => {}))
-  }
+  if (handOff) toast($, `${S.compacts} compactions in this chat: Claude writes a session handoff at its next clean breakpoint, then the band clears and continues in a fresh chat.`, { timeoutMs: 15000 })
 }
 
-// What follows a captured handoff. Off the hook: the turn is ending, and a dialog would hold it open
+// The compaction handoff is not forced mid-work: Claude reads that it is due with its prompts and tool
+// results, and writes it once nothing is half done. Not while another handoff is queued, written or ready.
+const dueNow = () => S.handoffDue && settings.compactHandoff > 0 && !H.text && !H.armed && !handoffPending && !H.continuing
+let dueTold = '' // the turn and compaction count a tool result last told it for: once each
+function dueNote() {
+  return `session-band: this chat was compacted ${S.compacts} times, and each compaction drops detail. The user set it up with /${names.cmd} compacts that such a chat goes on in a fresh chat from a session handoff that you write at the next clean breakpoint. Do not break off work for it: first finish the current step and check it, leave no edit half done, and let every command, background task and subagent you started finish. Then use the session-handoff skill and put everything a fresh session needs into the handoff: the goal and the user's exact requests, decisions and their reasons, what changed and how it was verified (files, commits, results), the open steps in order, and the paths, commands and IDs they need. Then end your turn: the band clears this chat and continues from the handoff.`
+}
+
+// What follows a captured handoff. Off the hook: the turn is ending, and a dialog would hold it open.
+// One asked for (by you, or by the due compaction handoff) settles the due one.
 function afterHandoff($, askAfter) {
+  if (askAfter) S.handoffDue = false
   if (askAfter === 'continue') $.clock.after(AUTO_GRACE, () => continueOnce($).catch(() => {}))
   else if (askAfter) $.clock.after(300, () => offerContinue($).catch(() => {}))
 }
@@ -614,6 +630,7 @@ function myHeartbeat() {
     compacts: S.compacts,
     head: S.head,
     handedOff: S.handedOff,
+    handoffDue: S.handoffDue,
     updatedAt: now,
   }
 }
@@ -715,22 +732,35 @@ async function restoreSession($) {
 
 // When the transcript's last model response was written. Not the file's mtime:
 // a resume appends rows. Claude Code names the folder after the launch cwd.
+// Read back from the end in 1 MiB ranges, at most 8 MiB: one read over 4 MiB is refused.
 async function lastResponseAt($) {
   const path = `${claudeDir}/projects/${S.cwd.replace(/[^A-Za-z0-9]/g, '-')}/${S.id}.jsonl`.replace(/\\/g, '/')
-  let lines = []
+  let end = 0
   try {
-    lines = (await $.fs.read(path)).split('\n')
+    end = (await $.fs.stat(path)).size
   } catch {
     return 0 // no transcript there: the cache state stays unknown
   }
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (!lines[i].includes('"assistant"')) continue
+  let cut = '' // the row a later range starts inside, completed by the range before it
+  for (let i = 0; i < 8 && end > 0; i++) {
+    const offset = Math.max(0, end - TAIL_READ)
+    let lines = []
     try {
-      const row = JSON.parse(lines[i])
-      if (row.type === 'assistant' && row.timestamp) return Date.parse(row.timestamp) || 0
+      lines = ((await $.fs.read(path, { offset, length: end - offset })) + cut).split('\n')
     } catch {
-      // a half-written last line
+      return 0
     }
+    cut = offset ? lines.shift() : ''
+    for (let j = lines.length - 1; j >= 0; j--) {
+      if (!lines[j].includes('"assistant"')) continue
+      try {
+        const row = JSON.parse(lines[j])
+        if (row.type === 'assistant' && row.timestamp) return Date.parse(row.timestamp) || 0
+      } catch {
+        // a half-written last line
+      }
+    }
+    end = offset
   }
   return 0
 }
@@ -754,6 +784,7 @@ async function followSessionId($) {
   S.lastActivity = 0
   S.keepWarm = false
   H.armed = false
+  H.askAfter = false // set by the previous chat's due handoff: never clears this chat unasked
   H.file = H.lastFile = '' // the previous chat's handoff file is not this chat's
   H.announce = false
   await restoreSession($)
@@ -765,9 +796,9 @@ async function storedCompacts($, id) {
   try {
     const path = outsidePath('live', id)
     const live = (await $.fs.exists(path)) ? JSON.parse(await $.fs.read(path)) : {}
-    return { compacts: Number(live.compacts) || 0, head: String(live.head || ''), handedOff: live.handedOff === true }
+    return { compacts: Number(live.compacts) || 0, head: String(live.head || ''), handedOff: live.handedOff === true, handoffDue: live.handoffDue === true }
   } catch {
-    return { compacts: 0, head: '', handedOff: false }
+    return { compacts: 0, head: '', handedOff: false, handoffDue: false }
   }
 }
 
@@ -950,7 +981,8 @@ function statusText() {
   lines.push(`Alerts: ${settings.alerts ? 'on' : 'off'} (a big cache about to go cold, another chat waiting on you). Turn ${settings.alerts ? 'off' : 'on'}: /${n} alerts ${settings.alerts ? 'off' : 'on'}.`)
   lines.push(`Cold-send guard: ${settings.guard ? 'on' : 'off'} for contexts over ${tokens(settings.bigTokens)} tokens.`)
   const at = settings.compactHandoff
-  lines.push(`Compactions in this chat: ${S.compacts}. ${at > 0 ? `At ${at} the band runs the session handoff, then clears and continues. Change: /${n} compacts <n|off>.` : `No handoff by count. Turn on: /${n} compacts 10.`}`)
+  const due = S.handoffDue ? 'A handoff is due: Claude was told to write it at its next clean breakpoint.' : `At ${at} Claude writes a session handoff at its next clean breakpoint, then the band clears and continues.`
+  lines.push(`Compactions in this chat: ${S.compacts}. ${at > 0 ? `${due} Change: /${n} compacts <n|off>.` : `No handoff by count. Turn on: /${n} compacts 10.`}`)
   lines.push(`Settings: /${n} ttl 5|60|auto, /${n} guard on|off, /${n} big 150k, /${n} alerts [on|off], /${n} toasts [on|off] (no value toggles). Also /${n} keepwarm [hours|off], /${n} board, /${n} handoff [continue].`)
   return lines.join('\n')
 }
@@ -1007,7 +1039,7 @@ const SUBCOMMANDS = [
   ['board', 'Every local chat in one pane'],
   ['handoff', 'Write a session handoff, then clear and continue'],
   ['handoff continue', 'Clear this chat and continue with the ready handoff'],
-  ['compacts 10', 'Hand off, clear and continue once a chat was compacted this often'],
+  ['compacts 10', 'Once a chat was compacted this often, Claude hands off at a clean breakpoint'],
   ['compacts off', 'Never hand off because of compactions'],
   ['guard on', 'Ask before a message rewrites a big cold cache'],
   ['guard off', 'Send to a big cold cache without asking'],
@@ -1084,7 +1116,7 @@ export function register(on) {
       endedId = S.id
       S.id = ''
       // the ended chat's: the next chat loads its own in followSessionId
-      Object.assign(S, { compacts: 0, head: '', handedOff: false })
+      Object.assign(S, { compacts: 0, head: '', handedOff: false, handoffDue: false })
     }
     return next(e)
   })
@@ -1109,7 +1141,7 @@ export function register(on) {
     const left = msLeft(S.lastActivity, ttl)
     const isCold = left !== null && left <= 0
     const fromUser = e.origin && (e.origin.kind === 'composer' || e.origin.kind === 'bridge')
-    if (!settings.guard || !fromUser || !isCold || S.ctx < settings.bigTokens || e.turnId) return next(withAuto(e))
+    if (!settings.guard || !fromUser || !isCold || S.ctx < settings.bigTokens || e.turnId) return next(withNotes(e))
     const cost = money(rewriteCost(S.ctx, S.model, ttl))
     let answer = 'Send anyway'
     try {
@@ -1119,7 +1151,7 @@ export function register(on) {
       )
     } catch {
       // nobody to ask (a -p run, or the dialog was dismissed): send as typed
-      return next(withAuto(e))
+      return next(withNotes(e))
     }
     if (answer === 'Compact first, then send') {
       try {
@@ -1127,9 +1159,9 @@ export function register(on) {
       } catch {
         // compaction refused or failed: send anyway
       }
-      return next(withAuto(e))
+      return next(withNotes(e))
     }
-    if (answer === 'Send anyway') return next(withAuto(e))
+    if (answer === 'Send anyway') return next(withNotes(e))
     toast($, 'Not sent. A fresh session with a short handoff avoids the rewrite entirely.', { timeoutMs: 8000 })
     return { drop: 'Cancelled by session-band before a cold cache rewrite' }
   })
@@ -1137,7 +1169,7 @@ export function register(on) {
   on('turn.start', async ($, e, next) => {
     now = await $.clock.now()
     S.working = true
-    if (e.turnId) S.turnId = e.turnId
+    if (e.turnId && !e.agentId) S.turnId = e.turnId
     if (!e.agentId) for (const m of String(e.text || '').matchAll(/<task-id>(\w+)<\/task-id>/g)) bgShells.delete(m[1])
     if (!e.agentId) for (const m of String(e.text || '').matchAll(SIDE_DONE)) bgShells.delete(m[1])
     await heartbeat($, true)
@@ -1150,6 +1182,7 @@ export function register(on) {
     const fresh = !e.agentId && (await liveTokens($)) === undefined
     const result = yield* next(e)
     if (fresh) await noteCompaction($)
+    if (!e.agentId && H.armed && e.turnId !== H.notTurn && result) H.stepText = pickHandoff(handoffBody(result.answer), H.stepText)
     if (e.agentId || !result || !result.usage) return result
     now = await $.clock.now()
     const u = result.usage
@@ -1240,8 +1273,11 @@ export function register(on) {
   on('tool.call', async ($, e, next) => {
     if (auto && e.tool === 'AskUserQuestion') return { deny: AUTO_ASK }
     if (!e.agentId) S.tool = e.tool
-    // Claude calling the handoff skill itself: this turn's answer is the handoff
-    if (!e.agentId && e.tool === 'Skill' && HANDOFF_SKILL.test(String(e.skill || '')) && !H.resuming) armHandoff(true)
+    // Claude calling the handoff skill itself: this turn's answer is the handoff, the due one cleared and continued
+    if (!e.agentId && e.tool === 'Skill' && HANDOFF_SKILL.test(String(e.skill || '')) && !H.resuming) {
+      armHandoff(true)
+      if (S.handoffDue) H.askAfter = H.askAfter || 'continue'
+    }
     if (e.tool === 'AskUserQuestion') {
       now = await $.clock.now()
       S.waitingSince = now
@@ -1256,7 +1292,16 @@ export function register(on) {
         await heartbeat($, true) // into the live file before a reload can lose it
       }
       // a denied or failed write left the file as it was
-      if (!e.agentId && r && !r.deny && !r.isError && noteHandoffFile(e)) await captureHandoffFile($, H.file, true)
+      if (!e.agentId && r && !r.deny && !r.isError && noteHandoffFile(e)) {
+        if (S.handoffDue) H.askAfter = H.askAfter || 'continue'
+        await captureHandoffFile($, H.file, true)
+      }
+      // a due handoff: the first tool result of a turn tells Claude, and again after each compaction
+      const key = `${S.turnId}:${S.compacts}`
+      if (!e.agentId && r && !r.deny && dueNow() && dueTold !== key) {
+        dueTold = key
+        return { ...r, context: [...(r.context ?? []), dueNote()] }
+      }
       return r
     } finally {
       if (S.waitingSince) {
