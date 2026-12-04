@@ -171,6 +171,30 @@ test('a reopened chat whose transcript is over 4 MiB still gets its cache time',
   expect(live().lastActivity).toBe(at)
 })
 
+test("a reopened chat whose transcript cannot be read back to its last response takes its cache time from the band's last live file", async ($, on) => {
+  const at = NOW - 60000
+  // 9 MiB after the last response: past the 8 ranges the band reads, and over the 4 MiB an engine without ranges answers
+  const transcript = [JSON.stringify({ type: 'assistant', timestamp: new Date(at - 600000).toISOString(), message: { role: 'assistant' } }), JSON.stringify({ type: 'user', message: { role: 'user', content: 'x'.repeat(9 * 1024 * 1024) } })].join('\n') + '\n'
+  const { live } = await start($, on, (on) => {
+    on('session.messages', () => ({ value: [{ role: 'assistant', text: 'ok', toolUses: [] }] }))
+  }, { ...previous({ lastActivity: at, ended: true }), 'D:/home/t/.claude/projects/d--VSC-demo/sess-1.jsonl': transcript })
+  expect(live().lastActivity).toBe(at)
+})
+
+test("a subagent's turn that starts after the chat's own turn ended does not show the chat as working", async ($, on) => {
+  const { live } = await start($, on, (on) => {
+    on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
+    on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
+  })
+  await $.turn.start({ turnId: 't1' } as any)
+  expect(live().state).toBe('working')
+  await $.turn.complete({ reason: 'answer', answer: 'Done.', durationMs: 1, isAborted: false, turnId: 't1' } as any)
+  expect(live().state).toBe('idle')
+  // a background agent goes on after the turn: no turn.complete of the chat follows it
+  await $.turn.start({ turnId: 'a1', agentId: 'agent-1' } as any)
+  expect(live().state).toBe('idle')
+})
+
 // A reopened chat is a process started with --resume: only session.start fires
 test('a resumed chat restores context, cost, cache time and a ready handoff', async ($, on) => {
   const transcript = [
@@ -379,25 +403,59 @@ test('a denied edit of a handoff file is not a handoff write', async ($, on) => 
   await $.turn.complete({ reason: 'answer', answer: 'The edit was denied.', durationMs: 1, isAborted: false, turnId: 't1' } as any)
   expect(live().handoff).toBe('idle')
 })
-test('rows of the mods beneath sit above the band row, one cell apart on desktop and none in the terminal', async ($, on) => {
+test("core's own drawing sits above the band and takes no gap; help rows are one cell above the band row on desktop", async ($, on) => {
   const transcript = JSON.stringify({ type: 'assistant', timestamp: new Date(NOW - 60000).toISOString(), message: { role: 'assistant' } })
   await start($, on, (on) => {
     on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 90000, window: 200000 }, rateLimits: [], cost: { usd: 1 } } }))
     on('session.messages', () => ({ value: [{ role: 'assistant', text: 'ok', toolUses: [] }] }))
-    on('ui.render', ($: any, e: any) => $.ui.resolve(e).Box({ key: 'beneath', children: [] }))
+    on('ui.render', () => ({ type: 'engine', ref: 0 }))
   }, { 'D:/home/t/.claude/projects/d--VSC-demo/sess-1.jsonl': transcript })
   const all = (n: any): any[] => (n && typeof n === 'object' ? [n, ...(n.children || []).flatMap(all)] : [])
   for (const [surface, gap] of [['terminal', 0], ['desktop', 1]] as const) {
     const ui = await $.ui.mount({ plugin: 'session-band', surface, component: 'AbovePrompt', props: {} as any })
     // since 2.1.334 the drawing stacks one row per plugin (AbovePromptList); the band's is the one holding its row
-    const drawn = all(await ui.drawn()).find((n) => n.type === 'Box' && (n.children || []).some((c: any) => c.props?.justifyContent === 'space-between'))
-    expect(drawn.props.rowGap).toBe(gap)
-    const shown = drawn.children.filter((n: any) => n.props?.display !== 'none')
-    // what next(e) answered: the Box itself, or since 2.1.334 the engine's reference to it
-    const beneath = (n: any) => n.props?.key === 'beneath' || n.type === 'engine'
-    expect(shown.map((n: any) => beneath(n) ? 'beneath' : n.props?.justifyContent)).toEqual(['beneath', 'space-between'])
+    const nodes = all(await ui.drawn())
+    const holding = (pred: (c: any) => boolean) => nodes.find((n) => n.type === 'Box' && (n.children || []).some(pred))
+    const band = holding((c) => c.props?.justifyContent === 'space-between')
+    expect(band.props.rowGap).toBe(gap)
+    // The desktop draws core's node as a slot: inside the gapped column it would push the band row down by one gap
+    expect(band.children.filter((n: any) => n.props?.display !== 'none').map((n: any) => n.type === 'engine' ? 'engine' : n.props?.justifyContent)).toEqual(['space-between'])
+    const outer = holding((c) => c.type === 'engine')
+    expect(outer.props?.rowGap ?? 0).toBe(0)
+    expect(outer.children.map((n: any) => n.type === 'engine' ? 'engine' : n === band ? 'band' : n.type)).toEqual(['engine', 'band'])
     await ui.unmount()
   }
+})
+test("another mod's row above the band is one cell away on desktop; the band alone or on top takes no space above", async ($, on) => {
+  const transcript = JSON.stringify({ type: 'assistant', timestamp: new Date(NOW - 60000).toISOString(), message: { role: 'assistant' } })
+  await start($, on, (on) => {
+    on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 90000, window: 200000 }, rateLimits: [], cost: { usd: 1 } } }))
+    on('session.messages', () => ({ value: [{ role: 'assistant', text: 'ok', toolUses: [] }] }))
+    on('ui.render', () => ({ type: 'engine', ref: 0 }))
+  }, { 'D:/home/t/.claude/projects/d--VSC-demo/sess-1.jsonl': transcript })
+  const all = (n: any): any[] => (n && typeof n === 'object' ? [n, ...(n.children || []).flatMap(all)] : [])
+  const row = (plugin: string) => ({ plugin, tree: { type: 'Box', props: {}, children: [] } })
+  // an engine before 2.1.334 has no AbovePromptList: nothing stacks rows there
+  if (!(await $.ui.mount({ plugin: 'session-band', surface: 'desktop', component: 'AbovePromptList', props: { rows: [] } as any }).then((ui: any) => ui.unmount().then(() => true), () => false))) return
+  // core settles the rows, then asks for their arrangement
+  const stack = async (...plugins: string[]) => {
+    const ui = await $.ui.mount({ plugin: 'session-band', surface: 'desktop', component: 'AbovePromptList', props: { rows: plugins.map(row) } as any })
+    await ui.unmount()
+  }
+  const spaceAbove = async (surface: 'terminal' | 'desktop') => {
+    const ui = await $.ui.mount({ plugin: 'session-band', surface, component: 'AbovePrompt', props: {} as any })
+    const outer = all(await ui.drawn()).find((n) => n.type === 'Box' && (n.children || []).some((c: any) => c.type === 'engine'))
+    await ui.unmount()
+    return outer.props?.marginTop ?? 0
+  }
+  expect(await spaceAbove('desktop')).toBe(0)
+  await stack('desktop-update', 'session-band')
+  expect(await spaceAbove('desktop')).toBe(1)
+  expect(await spaceAbove('terminal')).toBe(0)
+  await stack('session-band', 'desktop-update')
+  expect(await spaceAbove('desktop')).toBe(0)
+  await stack('session-band')
+  expect(await spaceAbove('desktop')).toBe(0)
 })
 test('hovering the plan limits shows when each window resets', async ($, on) => {
   const transcript = JSON.stringify({ type: 'assistant', timestamp: new Date(NOW - 60000).toISOString(), message: { role: 'assistant' } })

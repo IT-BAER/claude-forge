@@ -25,6 +25,7 @@ const S = {
   label: '',
   model: '',
   lastActivity: 0, // last main-loop request or keep-warm ping that touched the cache
+  lastSeen: 0, // lastActivity as this chat's live file held it when the process entered the chat
   ctx: 0,
   window: 0,
   costUsd: 0,
@@ -64,6 +65,7 @@ let mask = (s) => s
 let fleet = [] // heartbeats of every session, this one included
 const alerted = new Map() // sessionId -> state or warning key already announced
 let paneOpen = false
+let rowAbove = false // another mod's row is stacked above the band's
 let lastStepTotal = 0 // the previous main-loop request's input; a drop below 60 % is a compaction or /clear
 let modelLimits = [] // per-model weekly windows (Fable, ...) from the usage endpoint
 let usageAskedAt = -Infinity
@@ -722,7 +724,9 @@ async function restoreSession($) {
     // no messages: nothing more to restore
   }
   if (messages.length) {
-    S.lastActivity = await lastResponseAt($)
+    // 0 where the last response is out of reach (an engine without range reads refuses a transcript over 4 MiB):
+    // the band's last heartbeat for this chat stands in
+    S.lastActivity = (await lastResponseAt($)) || S.lastSeen
     for (const m of messages) for (const t of m.toolUses || []) noteHandoffFile(t)
     H.file = ''
     if (H.lastFile) await captureHandoffFile($, H.lastFile)
@@ -796,9 +800,9 @@ async function storedCompacts($, id) {
   try {
     const path = outsidePath('live', id)
     const live = (await $.fs.exists(path)) ? JSON.parse(await $.fs.read(path)) : {}
-    return { compacts: Number(live.compacts) || 0, head: String(live.head || ''), handedOff: live.handedOff === true, handoffDue: live.handoffDue === true }
+    return { compacts: Number(live.compacts) || 0, head: String(live.head || ''), handedOff: live.handedOff === true, handoffDue: live.handoffDue === true, lastSeen: Number(live.lastActivity) || 0 }
   } catch {
-    return { compacts: 0, head: '', handedOff: false, handoffDue: false }
+    return { compacts: 0, head: '', handedOff: false, handoffDue: false, lastSeen: 0 }
   }
 }
 
@@ -1168,7 +1172,8 @@ export function register(on) {
 
   on('turn.start', async ($, e, next) => {
     now = await $.clock.now()
-    S.working = true
+    // a background agent's turn can start after the chat's own turn ended, and no turn.complete of the chat follows it
+    if (!e.agentId) S.working = true
     if (e.turnId && !e.agentId) S.turnId = e.turnId
     if (!e.agentId) for (const m of String(e.text || '').matchAll(/<task-id>(\w+)<\/task-id>/g)) bgShells.delete(m[1])
     if (!e.agentId) for (const m of String(e.text || '').matchAll(SIDE_DONE)) bgShells.delete(m[1])
@@ -1404,10 +1409,23 @@ export function register(on) {
     ]
     if (cold) tips.push(help('ck-cr', 'cr = cold restarts', [`${cold} send${cold === 1 ? '' : 's'} rewrote the expired cache this session, ${coldUsd} in total`]))
     if (limits.length) tips.push(help('ck-limits', 'plan limits', resetsLines(limits, now)))
-    // The mods beneath (desktop-update) draw above the band row, so the band row stays next to the prompt.
     // Desktop draws the framed A button taller than the text, so a row beside it would touch it.
     // Step names ('sm') are refused by the engine; in the terminal the gap would cost a whole row.
-    return Box({ flexDirection: 'column', rowGap: e.surface === 'desktop' ? 1 : 0, children: below ? [...tips, below, mine] : [...tips, mine] })
+    const rowGap = e.surface === 'desktop' ? 1 : 0
+    const band = Box({ flexDirection: 'column', rowGap, children: [...tips, mine] })
+    // What is beneath draws above the band, so the band row stays next to the prompt. Core's own drawing
+    // ({ type: 'engine' }) is often empty: a gap beside it would show as blank space above the band row.
+    return Box({ flexDirection: 'column', marginTop: rowAbove ? rowGap : 0, rowGap: below && below.type !== 'engine' ? rowGap : 0, children: below ? [below, band] : [band] })
+  })
+
+  // Core stacks the mods' rows without space, and only this hook sees them: a row above gets one gap in the band's own row
+  on('ui.render', { component: 'AbovePromptList' }, async ($, e, next) => {
+    const above = e.props.rows.findIndex((r) => r.plugin === 'session-band') > 0
+    if (above !== rowAbove) {
+      rowAbove = above
+      $.ui.invalidate('ui.render')
+    }
+    return next(e)
   })
 
   on('ui.render', { component: 'Pane' }, async ($, e, next) => {
