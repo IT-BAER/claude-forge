@@ -756,6 +756,7 @@ for (const on_ of [true, false]) {
     expect(submitted.some((t) => t.startsWith(`Continue from session handoff: read ${HF}`))).toBe(on_)
     // the continuation skips this mod's own prompt.submit hook, so its text carries the A instruction
     if (on_) expect(submitted.find((t) => t.startsWith('Continue from session handoff:'))).toMatch(/do not re-explore\.\n\nAutonomous mode is on: nobody is at the keyboard\./)
+    if (on_) expect(submitted.find((t) => t.startsWith('Continue from session handoff:'))).not.toMatch(SKIP_RULE)
   })
 }
 
@@ -941,6 +942,136 @@ test('with A on, the third handoff within 15 minutes turns A off instead of cont
   expect(live().auto).toBe(false)
   expect(live().handoff).toBe('ready')
   expect(toasts.some((t) => /^Autonomous mode off: 3 handoffs in 15 minutes/.test(t))).toBe(true)
+})
+
+const autoCmd = (at: number) => JSON.stringify({ cmd: 'auto', at, by: 'afk-shutdown' })
+const AUTO_TOAST = 'Autonomous mode on, set by afk-shutdown: nobody is at the keyboard.'
+
+test('an auto command file turns A on and says who did', async ($, on) => {
+  const { files, clock, live, toasts } = await startAuto($, on)
+  expect(live().auto).toBe(false)
+  files[CMD] = autoCmd(NOW)
+  await clock.advance(2000)
+  expect(live().auto).toBe(true)
+  expect(JSON.parse(files[CMD]!).doneAt).toBeDefined()
+  expect(toasts).toContain(AUTO_TOAST)
+})
+
+test('an auto command file while a handoff is ready leaves A off and clears nothing', async ($, on) => {
+  const { files, ran, clock, handoffTurn, live, toasts } = await startAuto($, on)
+  await handoffTurn('t1', true)
+  expect(live().handoff).toBe('ready')
+  files[CMD] = autoCmd(NOW)
+  await clock.advance(6000)
+  expect(live().auto).toBe(false)
+  expect(ran).not.toContain('clear')
+  expect(toasts).not.toContain(AUTO_TOAST)
+})
+
+test('an auto command file during a turn that started while a handoff waits leaves A off and clears nothing', async ($, on) => {
+  const { files, ran, clock, handoffTurn, live } = await startAuto($, on)
+  await handoffTurn('t1', true)
+  expect(live().handoff).toBe('ready')
+  // a turn without a typed prompt (a notification, the watcher's message) keeps the waiting handoff
+  await $.turn.start({ turnId: 't2' } as any)
+  files[CMD] = autoCmd(NOW + 5000)
+  await clock.advance(2000)
+  expect(JSON.parse(files[CMD]!).doneAt).toBeDefined()
+  expect(live().auto).toBe(false)
+  await $.turn.complete({ reason: 'answer', answer: 'ok', durationMs: 1, isAborted: false, turnId: 't2' } as any)
+  await clock.advance(6000)
+  expect(live().auto).toBe(false)
+  expect(ran).not.toContain('clear')
+})
+
+test('an auto command file of afk-shutdown while A is on from the band adds the skip rule', async ($, on) => {
+  const { files, clock, toggle, live } = await startAuto($, on)
+  await toggle()
+  expect(live().autoBy).toBe('')
+  files[CMD] = autoCmd(NOW)
+  await clock.advance(2000)
+  expect(live().auto).toBe(true)
+  expect(live().autoBy).toBe('afk-shutdown')
+  expect((await promptContext($))[0]).toMatch(SKIP_RULE)
+})
+
+test('an auto command file while A is on does not restart the 3-handoff loop stop', async ($, on) => {
+  const { files, ran, clock, toggle, handoffTurn, live } = await startAuto($, on)
+  await toggle()
+  for (const id of ['t1', 't2']) {
+    await handoffTurn(id, true)
+    await clock.advance(6000)
+  }
+  files[CMD] = autoCmd(NOW + 12000)
+  await clock.advance(2000)
+  expect(JSON.parse(files[CMD]!).doneAt).toBeDefined()
+  await handoffTurn('t3', true)
+  await clock.advance(6000)
+  expect(ran.filter((c) => c === 'clear').length).toBe(2)
+  expect(live().auto).toBe(false)
+})
+
+test('with A on, an afk-shutdown end line in an earlier request of the turn turns A off when a Stop hook replaced the answer', async ($, on) => {
+  const { ran, clock, toggle, live, toasts, request, stepAnswer } = await startAuto($, on)
+  await toggle()
+  await $.turn.start({ turnId: 't1' } as any)
+  await $.tool.call({ tool: 'Write', file_path: HF, content: '...' } as any)
+  stepAnswer.value = `Handoff written.\n\n[afk-shutdown] DONE handoff=${HF}\n`
+  await request()
+  await $.turn.complete({ reason: 'answer', answer: 'wiki: skipped, nothing durable.', durationMs: 1, isAborted: false, turnId: 't1' } as any)
+  await clock.advance(6000)
+  expect(ran).not.toContain('clear')
+  expect(live().auto).toBe(false)
+  expect(live().handoff).toBe('ready')
+  expect(toasts.some((t) => /^Autonomous mode off: the turn ended with the afk-shutdown end line/.test(t))).toBe(true)
+})
+
+// What the afk-shutdown kickoff tells a chat; a chat the band cleared has no kickoff until the watcher's next wake
+const SKIP_RULE = /skip actions that need the user's approval \(deploy, publish, send, delete, force-push, production changes\)/
+const promptContext = async ($: any) => ((await $.prompt.submit({ text: 'next', origin: { kind: 'composer' } } as any)) as any).context ?? []
+
+test('with A set by an auto command file, each prompt also carries the afk-shutdown skip rule, until A is set on the band', async ($, on) => {
+  const { files, clock, toggle, live } = await startAuto($, on)
+  files[CMD] = autoCmd(NOW)
+  await clock.advance(2000)
+  expect(live().autoBy).toBe('afk-shutdown')
+  const ctx = await promptContext($)
+  expect(ctx.length).toBe(1)
+  expect(ctx[0]).toMatch(/nobody is at the keyboard/)
+  expect(ctx[0]).toMatch(SKIP_RULE)
+  await toggle()
+  expect(live().autoBy).toBe('')
+  await toggle()
+  expect(live().auto).toBe(true)
+  expect(live().autoBy).toBe('')
+  expect((await promptContext($))[0]).not.toMatch(SKIP_RULE)
+})
+
+test('with A set by an auto command file, the continuation after a clear carries the afk-shutdown skip rule', async ($, on) => {
+  const { files, ran, clock, submitted, handoffTurn, live } = await startAuto($, on)
+  files[CMD] = autoCmd(NOW)
+  await clock.advance(2000)
+  await handoffTurn('t1', true)
+  await clock.advance(6000)
+  expect(ran).toContain('clear')
+  expect(submitted.find((t) => t.startsWith('Continue from session handoff:'))).toMatch(SKIP_RULE)
+  expect(live().autoBy).toBe('afk-shutdown')
+})
+
+test('an auto command file of another tool turns A on without the afk-shutdown skip rule', async ($, on) => {
+  const { files, clock, live, toasts } = await startAuto($, on)
+  files[CMD] = JSON.stringify({ cmd: 'auto', at: NOW })
+  await clock.advance(2000)
+  expect(live().auto).toBe(true)
+  expect(live().autoBy).toBe('')
+  expect(toasts).toContain('Autonomous mode on, set from outside: nobody is at the keyboard.')
+  expect((await promptContext($))[0]).not.toMatch(SKIP_RULE)
+})
+
+test('after a reload, A set by afk-shutdown keeps the skip rule', async ($, on) => {
+  const { live } = await startAuto($, on, previous({ auto: true, autoBy: 'afk-shutdown', bg: [] }))
+  expect(live().autoBy).toBe('afk-shutdown')
+  expect((await promptContext($))[0]).toMatch(SKIP_RULE)
 })
 
 test('with A on, handoffs more than 15 minutes apart keep continuing', async ($, on) => {

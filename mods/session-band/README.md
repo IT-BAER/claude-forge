@@ -74,11 +74,14 @@ Press `A` at the right end of the band. A toast confirms it. While A is on, the 
 
 A lasts for the current Claude Code process only. It is not saved, so a restart or a new window starts with A off.
 
+Another tool can turn A on for a chat with a command file, `~/.claude/mods-data/session-band/commands/<session id>.json` with the content `{"cmd":"auto","at":<Unix time in milliseconds>}` (UTF-8 without a BOM). The band reads it within 2 seconds and ignores one older than 30 seconds. It turns A on only. While A is already on it leaves A and its loop count as they are. While a handoff waits for `c` it does nothing, also during a running turn, because A would clear that chat as soon as it is idle. The chat's live file (`live/<session id>.json`, field `auto`) shows the result. The afk-shutdown watcher uses this for the sessions it looks after and adds `"by":"afk-shutdown"`. With that field, also when A was already on, the hidden context block and the continuation prompt get one more sentence, until A goes off: skip actions that need your approval (deploy, publish, send, delete, force-push, production changes) unless you already approved them, and record each skipped one as an open step. A chat the band cleared would otherwise have no such limit until the watcher's next message. The live file shows it as `autoBy`.
+
 ### What changes while A is on
 
 - Each prompt carries one more hidden context block: nobody is at the keyboard, do not ask or wait for "proceed" or "go", decide with your own recommendation and continue. The continuation prompt after a clear ends with the same text. It is not a system prompt section, because the built-in `cc-plugin-sec-default` skips `prompt.compose` for installed mods; a turn that starts without a prompt (a task notification) does not get it.
 - Every `AskUserQuestion` is refused. The refusal tells Claude to pick its recommended option and continue.
 - After a handoff turn, the band does not ask "Clear and continue?". It does that by itself.
+- The cold-send guard does not ask. A message into a big chat with a cold cache is sent as typed.
 
 ### The loop
 
@@ -94,7 +97,7 @@ The band tells Claude to write a handoff only when the compaction count is reach
 | Event | Toast |
 | --- | --- |
 | A turn ends without a handoff and with no background work left. Claude found nothing left to do, or the turn broke off. | `Autonomous mode off: the turn ended without a handoff.` |
-| The turn's answer ends with an afk-shutdown end line (`[afk-shutdown] DONE handoff=...` or `BLOCKED ...`). The afk-shutdown watcher counts the session as finished, so continuing would start new work while the PC waits to shut down. The handoff waits for `c`. | `Autonomous mode off: the turn ended with the afk-shutdown end line, so this session is finished. The handoff waits for c.` |
+| The turn's answer ends with an afk-shutdown end line (`[afk-shutdown] DONE handoff=...` or `BLOCKED ...`), or an earlier answer of the turn did and a Stop hook added a short one after it. The afk-shutdown watcher counts the session as finished, so continuing would start new work while the PC waits to shut down. The handoff waits for `c`. | `Autonomous mode off: the turn ended with the afk-shutdown end line, so this session is finished. The handoff waits for c.` |
 | `/clear` failed. The band stops instead of retrying. | `Autonomous mode off: clear and continue failed.` |
 | A third handoff is ready within 15 minutes, for example a chain of "check again later" handoffs. The band does not continue it; it waits for `c`. | `Autonomous mode off: 3 handoffs in 15 minutes, possible loop. The handoff waits for c.` |
 

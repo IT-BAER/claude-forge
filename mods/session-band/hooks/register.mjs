@@ -101,12 +101,17 @@ const RESUME_LINE = /^\s*Continue from session handoff:/i
 // Autonomous mode (the band's A): each ready handoff is cleared and continued
 // without you, until a turn ends without one. Lasts for this process; a mod reload takes it back from the live file.
 let auto = false
+let afkEndTurn = '' // the chat's turn whose own request ended with the afk-shutdown end line
 const AUTO_GRACE = 3000 // after the turn end: turn.complete is still taking the handoff file
 const AUTO_PROMPT = 'Autonomous mode is on: nobody is at the keyboard. Do not ask the user or wait for approval, "proceed" or "go". Where you would ask or offer a choice, decide with your own recommendation and continue.'
 const AUTO_ASK = 'Autonomous mode is on and nobody can answer. Pick your recommended option for each question and continue.'
+// A set by the afk-shutdown watcher: a chat the band cleared has no kickoff until the watcher's next wake, so its limit rides here
+let autoBy = ''
+const AFK_RULE = "Set by afk-shutdown: skip actions that need the user's approval (deploy, publish, send, delete, force-push, production changes) unless the user already approved them, and record each skipped one as an open step."
+const autoPrompt = () => (autoBy ? `${AUTO_PROMPT} ${AFK_RULE}` : AUTO_PROMPT)
 // Per-prompt context: the built-in cc-plugin-sec-default skips prompt.compose for installed mods
 function withNotes(e) {
-  const notes = [...(auto ? [AUTO_PROMPT] : []), ...(dueNow() ? [dueNote()] : [])]
+  const notes = [...(auto ? [autoPrompt()] : []), ...(dueNow() ? [dueNote()] : [])]
   return notes.length ? { ...e, context: [...(e.context ?? []), ...notes] } : e
 }
 // Every band toast; /session-band toasts off mutes them all, errors included (the band still shows the state)
@@ -126,12 +131,26 @@ const BG_STARTED = /(?:running in background with ID: |moved to the background \
 const SIDE_DONE = /\((local_[\w-]+)\) finished a turn/g
 const bgShells = new Map() // task or session id -> started at
 
-async function setAuto($, on, why) {
+async function setAuto($, on, why, by = '') {
   auto = on
+  autoBy = on ? by : ''
   autoRuns = []
   if (why) toast($, why, { timeoutMs: 10000 })
   $.ui.invalidate('ui.render')
   await heartbeat($, true)
+}
+
+// A already on keeps its loop-stop count and only takes the afk-shutdown rule. A waiting handoff,
+// also during a running turn, would be cleared at the next idle moment: A stays off.
+async function autoFromOutside($, by) {
+  const afk = by === 'afk-shutdown'
+  if (auto) {
+    if (!afk || autoBy) return
+    autoBy = by
+    return heartbeat($, true)
+  }
+  if (H.text && !H.continuing) return
+  await setAuto($, true, `Autonomous mode on, set ${afk ? 'by afk-shutdown' : 'from outside'}: nobody is at the keyboard.`, afk ? by : '')
 }
 
 // A mod reload starts the module over mid-chat: A and the background shells come back from the
@@ -143,6 +162,7 @@ async function restoreAuto($) {
     const live = JSON.parse(await $.fs.read(path))
     if (!live || live.ended) return
     auto = !!live.auto
+    autoBy = auto && live.autoBy === 'afk-shutdown' ? live.autoBy : ''
     for (const [id, at] of Array.isArray(live.bg) ? live.bg : []) if (now - at < AUTO_BG_MS) bgShells.set(id, at)
   } catch {
     // no readable record: A stays off
@@ -425,7 +445,7 @@ async function clearAndContinue($) {
     return
   }
   // our own submit skips our prompt.submit hook, so the A text rides in the prompt
-  const text = auto ? `${continuationPrompt()}\n\n${AUTO_PROMPT}` : continuationPrompt()
+  const text = auto ? `${continuationPrompt()}\n\n${autoPrompt()}` : continuationPrompt()
   const path = H.path
   H.continuing = true
   $.ui.invalidate('ui.render')
@@ -695,7 +715,7 @@ async function writeLive($, hb, ended) {
     }
     lastLiveHandoff = handoffState()
     // an ended chat has no handoff in progress: clear and continue ends it while it still shows clearing
-    const live = { ...hb, surfaces, rateLimits: allLimits(), rewriteUsd: rewriteCost(S.ctx, S.model, ttlMin()), bigTokens: settings.bigTokens, masked: rec.strict, handoff: ended ? 'idle' : lastLiveHandoff, auto, bg: [...bgShells], ended }
+    const live = { ...hb, surfaces, rateLimits: allLimits(), rewriteUsd: rewriteCost(S.ctx, S.model, ttlMin()), bigTokens: settings.bigTokens, masked: rec.strict, handoff: ended ? 'idle' : lastLiveHandoff, auto, autoBy, bg: [...bgShells], ended }
     await $.fs.write(outsidePath('live', hb.id), JSON.stringify(live))
   } catch {
     // a failed write only leaves the outside readers stale
@@ -838,6 +858,7 @@ async function applyFileCommand($) {
   // not awaited: a queued handoff waits for the turn to end
   if (c.cmd === 'handoff') runHandoff($).catch(() => {})
   else if (c.cmd === 'continue') clearAndContinue($).catch(() => {})
+  else if (c.cmd === 'auto') await autoFromOutside($, c.by)
 }
 
 async function outsideStep($) {
@@ -1145,7 +1166,7 @@ export function register(on) {
     const left = msLeft(S.lastActivity, ttl)
     const isCold = left !== null && left <= 0
     const fromUser = e.origin && (e.origin.kind === 'composer' || e.origin.kind === 'bridge')
-    if (!settings.guard || !fromUser || !isCold || S.ctx < settings.bigTokens || e.turnId) return next(withNotes(e))
+    if (!settings.guard || !fromUser || !isCold || S.ctx < settings.bigTokens || e.turnId || auto) return next(withNotes(e))
     const cost = money(rewriteCost(S.ctx, S.model, ttl))
     let answer = 'Send anyway'
     try {
@@ -1188,6 +1209,7 @@ export function register(on) {
     const result = yield* next(e)
     if (fresh) await noteCompaction($)
     if (!e.agentId && H.armed && e.turnId !== H.notTurn && result) H.stepText = pickHandoff(handoffBody(result.answer), H.stepText)
+    if (!e.agentId && result && AFK_END.test(String(result.answer || ''))) afkEndTurn = e.turnId
     if (e.agentId || !result || !result.usage) return result
     now = await $.clock.now()
     const u = result.usage
@@ -1248,7 +1270,7 @@ export function register(on) {
     await heartbeat($, true)
     // No handoff from this turn and no background work to wait for: nothing left to do (or the turn broke off)
     if (auto && !H.text && !H.armed && !handoffPending && !waitsForWork()) await setAuto($, false, 'Autonomous mode off: the turn ended without a handoff.')
-    if (auto && e.reason === 'answer' && AFK_END.test(String(e.answer || ''))) await setAuto($, false, 'Autonomous mode off: the turn ended with the afk-shutdown end line, so this session is finished. The handoff waits for c.')
+    if (auto && e.reason === 'answer' && (AFK_END.test(String(e.answer || '')) || (e.turnId && afkEndTurn === e.turnId))) await setAuto($, false, 'Autonomous mode off: the turn ended with the afk-shutdown end line, so this session is finished. The handoff waits for c.')
     // clear right after the grace instead of on the next 2 s tick
     if (auto && H.text) $.clock.after(AUTO_GRACE, () => outsideStep($).catch(() => {}))
     refreshModelLimits($).catch(() => {})
